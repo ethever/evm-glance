@@ -42,7 +42,7 @@ mod abi {
 }
 
 /// Best-effort classification from the contract's responses at one block.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Protocol {
     Erc20,
     Erc721,
@@ -63,7 +63,7 @@ impl fmt::Display for Protocol {
 }
 
 /// Metadata observed on chain. A reverted or undecodable field is absent.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Info {
     pub protocol: Protocol,
     pub name: Option<String>,
@@ -73,9 +73,17 @@ pub struct Info {
     pub total_supply: Option<U256>,
 }
 
+/// Recognized implementation slot layout, independent of the proxy's behavior.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProxyStyle {
+    Erc1967,
+    ZeppelinOs,
+}
+
 /// A block-pinned [Info] with runtime code size and optional ERC-20 details.
 /// Values reflect contract responses and storage, without certifying behavior.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Overview {
     pub info: Info,
     /// Runtime bytecode length in bytes at the queried address.
@@ -93,7 +101,7 @@ pub struct Overview {
     /// Nonzero address in the matching layout's admin slot, if populated.
     pub admin: Option<Address>,
     /// Observed storage layout (`erc1967` or `zeppelinos`).
-    pub proxy_style: Option<&'static str>,
+    pub proxy_style: Option<ProxyStyle>,
     /// An RPC failure prevented one or more extra reads. Unsupported getters
     /// (revert or invalid ABI response) simply leave the relevant field absent.
     pub incomplete: bool,
@@ -298,13 +306,13 @@ impl Reader {
         // https://github.com/OpenZeppelin/openzeppelin-upgrades/blob/master/packages/core/src/eip-1967.ts
         for (style, implementation, admin, offset) in [
             (
-                "erc1967",
+                ProxyStyle::Erc1967,
                 "eip1967.proxy.implementation",
                 "eip1967.proxy.admin",
                 1,
             ),
             (
-                "zeppelinos",
+                ProxyStyle::ZeppelinOs,
                 "org.zeppelinos.proxy.implementation",
                 "org.zeppelinos.proxy.admin",
                 0,
@@ -577,7 +585,7 @@ mod tests {
         assert_eq!(result.paused, Some(false));
         assert_eq!(result.cap, None);
         assert_eq!(result.version.as_deref(), Some("v1"));
-        assert_eq!(result.proxy_style, Some("zeppelinos"));
+        assert_eq!(result.proxy_style, Some(ProxyStyle::ZeppelinOs));
         assert_eq!(result.implementation, Some(implementation));
         assert_eq!(result.admin, Some(admin));
         assert!(!result.incomplete);
@@ -605,7 +613,7 @@ mod tests {
         assert_eq!(result.paused, None);
         assert_eq!(result.cap, None);
         assert_eq!(result.version.as_deref(), Some("2"));
-        assert_eq!(result.proxy_style, Some("erc1967"));
+        assert_eq!(result.proxy_style, Some(ProxyStyle::Erc1967));
         assert_eq!(result.implementation, Some(implementation));
         assert_eq!(result.admin, None);
     }
