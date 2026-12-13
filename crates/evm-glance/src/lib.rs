@@ -19,11 +19,13 @@
 //! # Ok(())
 //! # }
 //! ```
+mod amount;
 mod pool;
 mod reader;
 mod registry;
 
 pub use alloy::primitives::{Address, U256};
+pub use amount::*;
 pub use pool::*;
 pub use reader::*;
 pub use registry::*;
@@ -48,23 +50,6 @@ pub fn resolve(chain_id: u64, input: &str) -> Result<Address, ResolveError> {
         .ok_or(ResolveError::UnknownToken(chain_id))
 }
 
-/// Exact decimal rendering for all uint8 precisions. Inserting a decimal
-/// point avoids both floating-point rounding and 10^decimals overflowing
-/// a uint256 for precisions above 77.
-pub fn format_amount(amount: U256, decimals: u8) -> String {
-    if decimals == 0 || amount.is_zero() {
-        return amount.to_string();
-    }
-    let places = usize::from(decimals);
-    let digits = amount.to_string();
-    let mut padded = format!("{digits:0>width$}", width = places + 1);
-    padded.insert(padded.len() - places, '.');
-    padded
-        .trim_end_matches('0')
-        .trim_end_matches('.')
-        .to_owned()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -75,18 +60,5 @@ mod tests {
         assert_eq!(resolve(1, &addr.to_string()), Ok(addr));
         assert_eq!(resolve(1, "WBnB"), Err(ResolveError::UnknownToken(1)));
         assert_eq!(resolve(1, "0xabc"), Err(ResolveError::InvalidAddress));
-    }
-
-    #[test]
-    fn amounts_never_round_or_overflow() {
-        assert_eq!(format_amount(U256::ZERO, 18), "0");
-        assert_eq!(format_amount(U256::from(10100), 4), "1.01");
-        assert_eq!(format_amount(U256::from(10000), 2), "100");
-        assert_eq!(format_amount(U256::from(1), 6), "0.000001");
-        assert_eq!(format_amount(U256::MAX, 0), U256::MAX.to_string());
-        assert_eq!(
-            format_amount(U256::from(1), 255),
-            format!("0.{}1", "0".repeat(254))
-        );
     }
 }
