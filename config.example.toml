@@ -1,0 +1,18 @@
+# Save as ~/.config/evg/config.toml (or $XDG_CONFIG_HOME/evg/config.toml).
+# Leave chain unset to keep automatic selection for weth, wbnb and other shortcuts.
+# chain = "ethereum"
+strategy = "fallback"
+
+# One endpoint can be a string. A list replaces the public default completely.
+[chains.ethereum]
+rpc = "https://ethereum-rpc.publicnode.com"
+# To race two of your own nodes, replace the preceding rpc line with both lines below.
+# rpc = ["http://127.0.0.1:8545", "http://127.0.0.1:8546"]
+# strategy = "race"
+
+[chains.bsc]
+rpc = ["https://bsc-rpc.publicnode.com"]
+
+# A local development network. Try evg -c 31337 <contract>.
+[chains.31337]
+rpc = "http://127.0.0.1:8545"
