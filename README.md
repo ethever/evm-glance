@@ -2,67 +2,85 @@
 
 English · [简体中文](README.zh-CN.md)
 
-`evg` reads token contracts by address or symbol. Ask for a token to get an overview, add an account to get its balance, or name the field you want. No ABI file, wallet, or API key required.
+`evg` reads EVM token contracts by address or symbol. Give it a token for an overview, add an account for its balance, or ask for a specific field. No wallet, ABI file or API key required.
+
+![USDC overview at Ethereum block 26621010 and the zero address's WETH balance at block 26621031](docs/terminal.png)
 
 ```sh
-cargo install --locked --git https://github.com/ethever/evm-glance --tag v0.1.0 evm-glance-cli
+cargo install --locked --git https://github.com/ethever/evm-glance --tag v0.1.1 evm-glance-cli
 
-evg weth
-evg wbnb
-evg -c base usdc
-evg 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2
+evg usdc -b 26621010
+evg weth balanceOf 0 -b 26621031
 ```
 
-A terminal shows a summary. This example was captured with `evg weth -b 26620914 --pretty`. Omit `-b` to use the current head.
+The second query expands `0` to the zero address. The first line shows the expanded call and the exact amount.
 
 ```text
-Wrapped Ether (WETH)  ·  ERC-20
-  Network       ethereum (1)  ·  block 26620914
-  Contract      0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2
-  Decimals      18
-  Total supply  2185524.163781663055180391
+weth.balanceOf 0x0000000000000000000000000000000000000000 = 1,088.924170800877388827
 ```
 
-## Look up one value
+Omit `-b` to read the latest block. Try `evg wbnb`, `evg -c base usdc` or `evg 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2`. Run `evg --list` offline to browse built-in symbols on [six networks](docs/tokens.md).
 
-```sh
-owner=0x000000000000000000000000000000000000dead
-
-evg usdc "$owner"                  # shorthand for balanceOf
-evg usdc "$owner" -b 26620914 --raw    # 57662888391
-evg usdc "$owner" -b 26620914 --units  # 57662.888391
-evg wbnb symbol                    # WBNB
-evg -c base weth address           # 0x4200000000000000000000000000000000000006
-```
+## Query a field
 
 | After `evg TOKEN` | Result |
 | --- | --- |
-| `name`, `symbol`, `decimals`, `supply` or `totalSupply` | One metadata field or the total supply |
+| `name`, `symbol`, `decimals`, `totalSupply` | Token metadata or total supply |
 | `address` | Resolved contract address |
-| `OWNER`, `balance OWNER` or `balanceOf OWNER` | ERC-20 balance or ERC-721 token count |
+| `balanceOf OWNER` or just `OWNER` | ERC-20 balance or ERC-721 token count |
 | `allowance OWNER SPENDER` | Remaining ERC-20 allowance |
 | `ownerOf ID` or `tokenURI ID` | ERC-721 owner or metadata URI |
-| `balance OWNER ID` or `uri ID` | ERC-1155 balance or verbatim URI template |
+| `balanceOf OWNER ID` or `uri ID` | ERC-1155 balance or unmodified URI template |
 
-IDs accept decimal and `0x` hexadecimal integers up to 256 bits. URI queries return the contract's string without fetching the resource.
+`balance` and `bal` are aliases for `balanceOf`. `supply` is an alias for `totalSupply`. Token IDs accept decimal or `0x` hexadecimal integers up to 256 bits. URI queries return the contract's string without fetching the resource.
 
-Run `evg --list` to browse 33 contracts on Ethereum, BNB Smart Chain, Base, Arbitrum One, OP Mainnet and Polygon PoS. Add `-c bsc` to filter the list. Shortcuts ignore case. The [network table](docs/tokens.md) explains how native and bridged assets differ.
+### Account shortcuts
 
-## Make it part of a pipeline
+`OWNER`, `SPENDER`, `--account` and `--spender` accept the same shortcuts. `evg` pads short values on the left with zeros to make a 20-byte address.
 
-When stdout is redirected, overviews become newline-delimited JSON and single fields become plain values. Large integers are decimal strings in JSON. Raw amounts are always in base units. Use `--units` for exact decimal scaling without floating point.
+| Input | Interpretation |
+| --- | --- |
+| 40 hex digits, with or without `0x` | A full address takes precedence, even if all 40 characters are decimal digits |
+| `0x1`, `0X0a`, `0xdead` | Hexadecimal, 1–40 digits after `0x` or `0X` |
+| `1`, `10` | Unsigned decimal, up to 160 bits. `10` is equivalent to `0xa` |
+| `0`, `zero`, `az` | The zero address |
+
+`TOKEN` still requires a full contract address or a built-in symbol. For example, `evg weth 0` is shorthand for `evg weth balanceOf 0`.
+
+## Read the overview
 
 ```sh
+evg usdc --basic
+evg usdc --account 0xdead --spender 1
+evg usdc --json --extended | jq '{code_size, self_balance, implementation, incomplete}'
+```
+
+Terminal overviews include extra details by default. Use `--basic` to skip the extra calls, or `--extended` to include them in JSON. `--account OWNER` adds the account address and balance at the same height as the overview. The `spender` and `allowance` fields appear only when you also pass `--spender SPENDER`.
+
+- **[ERC-20](https://eips.ethereum.org/EIPS/eip-20)** defines `totalSupply`, `balanceOf` and `allowance`. Its metadata fields `name`, `symbol` and `decimals` are optional. `self_balance` is the token contract's own balance.
+- **Extended results** include runtime code size. For ERC-20 candidates, `evg` also reads `owner()`, `paused()`, `cap()` and `version()` where available and checks ERC-1967 and ZeppelinOS proxy slots for implementation and admin addresses.
+- **Protocol detection** uses ERC-165 declarations for ERC-721 and ERC-1155 and infers ERC-20 from successful reads. This is a heuristic. Verify token identity by chain ID and contract address.
+
+Missing optional fields are `null` in JSON. `incomplete: true` flags an RPC failure during extra reads.
+
+## Use in a pipeline
+
+A terminal uses color for overviews and individual fields. `--pretty` forces a table even in a pipe. Set `--color` or `EVG_COLOR` to `auto`, `never` or `always`. The default `auto` respects `NO_COLOR` and `TERM=dumb`.
+
+Redirected output keeps the original format. Overviews are one compact JSON object per line. Each field produces one plain value. JSON, raw values and `--units` output have no color codes or digit separators.
+
+```sh
+evg usdc balanceOf 0xdead -b 26621010 --raw    # 57662888391
+evg usdc balanceOf 0xdead -b 26621010 --units  # 57662.888391
 evg weth | jq -r .total_supply
 printf 'weth\nwbnb\n' | evg - symbol
 evg --list -c ethereum | cut -f4 | evg - symbol
-evg usdc balance - --json < holders.txt | jq -r '[.owner, .value] | @tsv'
+evg usdc balanceOf - --json < holders.txt | jq -r '[.owner, .value] | @tsv'
 ```
 
-- Put `-` in one argument position to read it from stdin. Blank lines are ignored. Valid rows retain input order. Failed rows go to stderr with line numbers and processing continues. Use `--json` to associate each balance with its owner.
-- `--pretty` forces the terminal layout. `--raw` requests a single plain value. `--json` adds chain, height, address and query context to a scalar. Control characters in plain output are escaped. Set `NO_COLOR=1` to disable terminal colors.
-- `--list` is offline. Its piped output is tab-separated network, chain ID, shortcut and address. `--list --json` emits one object per shortcut.
-- Exit codes are `0` for success, `1` for query or I/O failure and `2` for usage or configuration errors. A stream returns the highest error code seen. Early pipe closure by `head` exits quietly.
+- `--raw` prints a single value, with amounts in base units. `--units` scales amounts exactly using `decimals()` and fails if precision is unavailable. `--json` includes chain, height, address and query context. Amounts in JSON are decimal strings in base units.
+- Put `-` in one argument position to read it line by line. Blank lines are ignored. Failed rows go to stderr with line numbers, and valid results keep their input order. `--list` emits tab-separated network, chain ID, symbol and address in a pipe.
+- Exit codes are `0` for success, `1` for query or I/O failure and `2` for usage or configuration errors. A stream returns the highest code seen.
 
 ## Choose a network and nodes
 
@@ -71,7 +89,7 @@ By default `evg` uses [PublicNode](https://publicnode.com/endpoints) over HTTPS.
 ```sh
 evg -c 1 -r http://127.0.0.1:8545 weth
 evg -c 1 -r "$RPC_A" -r "$RPC_B" --strategy race weth
-EVG_RPC_URLS="$RPC_A,$RPC_B" evg -c 1 -s round-robin usdc balance - < holders.txt
+EVG_RPC_URLS="$RPC_A,$RPC_B" evg -c 1 -s round-robin usdc balanceOf - < holders.txt
 ```
 
 | Strategy | Behavior |
@@ -82,7 +100,7 @@ EVG_RPC_URLS="$RPC_A,$RPC_B" evg -c 1 -s round-robin usdc balance - < holders.tx
 
 Each node must report the expected chain ID before it receives a contract call. A single explicit `-r` or environment endpoint can supply the chain ID if you did not set one. For multiple URLs, set `-c` to override the normal token defaults. A fast node cannot choose the network for the rest of a pool.
 
-The CLI reads the head once per chain per invocation. It pins the **height** for the entire input stream and reads all fields of each result from one node. A chain reorganization can change the block hash at that height. Racing optimizes latency and does not check agreement among providers. A historical `--block` requires a node with the corresponding state.
+The CLI pins the **height** for the entire input stream and reads all fields of each result from one node. Racing optimizes latency and does not check agreement among providers. A historical `--block` query needs a node with the corresponding state on a cache miss.
 
 ### Local configuration
 
@@ -90,6 +108,12 @@ Save [config.example.toml](config.example.toml) as `~/.config/evg/config.toml` o
 
 ```toml
 strategy = "fallback"
+
+[cache]
+enabled = true
+max_entries = 1024
+max_bytes = 8388608
+ttl_secs = 60
 
 [chains.ethereum]
 rpc = ["http://127.0.0.1:8545", "http://127.0.0.1:8546"]
@@ -109,10 +133,26 @@ Set a top-level `chain = "bsc"` or `chain = 56` to pin a default. Omit it to kee
 
 An explicit endpoint list replaces the default. Include a public endpoint yourself if you want it to receive fallback traffic. Public services may rate-limit requests. Keep provider keys out of shell history and version control.
 
+### Local result cache
+
+By default, `evg` caches complete, successful reads for 60 seconds under `$XDG_CACHE_HOME/evg/` (normally `~/.cache/evg/`). It evicts the least recently used entries to stay within 1,024 entries and 8 MiB. Set `max_entries` and `ttl_secs` to positive integers and `max_bytes` to at least 16,384 bytes. Results can include account addresses. The cache never stores RPC URLs in plain text.
+
+```sh
+evg -c 1 -b 26621031 weth balanceOf 0 --raw
+evg -c 1 -b 26621031 weth zero --json   # Can reuse the first result offline
+evg cache info --json
+evg --no-cache weth balanceOf 0
+evg cache clear                         # Remove all cached results
+```
+
+Each run that reads the latest block still contacts nodes to determine the height once per chain. With a known chain and explicit `-b`, a hit can be served offline. Reuse requires the same chain, height, ordered endpoints, strategy, contract, normalized query and read mode. The first two commands share a read because `0` and `zero` resolve to the same address and both output formats use base units.
+
+The cache cannot detect a reorganization that changes the block hash at the same height. Use `--no-cache` to skip cache reads and writes, or set `enabled = false` under `[cache]` to disable caching. Both `evg cache info` and `evg cache clear` accept `--json` and default to JSON in pipes.
+
 ## Embed the Rust library
 
 ```sh
-cargo add --git https://github.com/ethever/evm-glance --tag v0.1.0 evm-glance
+cargo add --git https://github.com/ethever/evm-glance --tag v0.1.1 evm-glance
 cargo add tokio --features macros,rt-multi-thread
 ```
 
@@ -125,15 +165,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pool = Pool::new(&[eth.rpc_url], Some(eth.id), Strategy::Fallback)?;
     let at = pool.snapshot(None).await?;
     let weth = resolve(at.chain_id, "weth")?;
-    let info = at.run(|rpc, block| rpc.info(weth, block)).await?;
-    println!("{} @ {}: {info:?}", weth, at.block);
+    let view = at.run(|rpc, block| rpc.overview(weth, block)).await?;
+    println!("{weth} @ {} {view:?}", at.block);
     Ok(())
 }
 ```
 
-Reuse `at` for related reads. A `run` closure may execute more than once, so keep it free of side effects. For a single endpoint, `Reader::new(url)?` exposes the same typed methods directly. `Reader::call` accepts a custom Alloy `SolCall` for other protocols. The library uses Alloy and Tokio directly and does not spawn `cast`.
-
-Protocol labels are best-effort. The reader checks ERC-165 declarations for ERC-721 and ERC-1155 and infers ERC-20 from successful getters. Missing optional metadata appears as `null` in JSON or `—` in a terminal. `--units` fails when precision is unavailable. A symbol or a protocol label cannot establish the identity of a contract.
+Reuse `at` for related reads. `Reader::overview` includes the extra fields. Use `Reader::info` for basic metadata or `Reader::call` for a custom Alloy `SolCall`. `Reader::new(url)?` works with a single endpoint. A pool may run a closure concurrently or retry it, so keep the closure free of side effects.
 
 ## Build and test
 

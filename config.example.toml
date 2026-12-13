@@ -3,6 +3,15 @@
 # chain = "ethereum"
 strategy = "fallback"
 
+# Local result cache defaults. Use --no-cache to skip reads and writes for one run.
+# Entries can include account addresses. RPC URLs are never stored in plain text.
+# evg cache info [--json] shows usage. evg cache clear [--json] removes cached results.
+[cache]
+enabled = true
+max_entries = 1024  # Must be positive.
+max_bytes = 8388608  # 8 MiB, minimum 16384 bytes. Evict least recently used entries at either limit.
+ttl_secs = 60       # Seconds since insertion, must be positive.
+
 # One endpoint can be a string. A list replaces the public default completely.
 [chains.ethereum]
 rpc = "https://ethereum-rpc.publicnode.com"
