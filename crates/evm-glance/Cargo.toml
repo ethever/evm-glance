@@ -11,3 +11,4 @@ alloy.workspace = true
 tokio.workspace = true
 thiserror.workspace = true
 futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
