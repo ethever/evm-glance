@@ -3,10 +3,21 @@
 # chain = "ethereum"
 strategy = "fallback"
 
-# Local result cache defaults. Use --no-cache to skip reads and writes for one run.
-# Latest-block reads check the current height before looking up cached results.
+# Optional amount format. Leave both lines commented for scientific notation
+# on screen and raw integer amounts in automatic single-field pipelines.
+# Setting a unit here also formats piped amounts. --unit overrides this file.
+# "e*" normalizes the raw integer (1 WETH = 1e18), "e0" to "e255" fix the
+# exponent, "token" uses decimals(), and "raw" retains the integer.
+# JSON always uses raw decimal strings.
+# [display]
+# unit = "e*"
+
+# Without -b, a hit reuses the saved block for up to 12 hours by default.
+# Hits skip all RPC calls, including checks of the block number and chain ID.
+# --refresh queries the node and updates the cache. --no-cache skips reads and writes.
+# Fixed -b heights use separate entries. A hit never extends the original lifetime.
 # Entries can include account addresses. RPC URLs are never stored in plain text.
-# evg cache info [--json] shows usage. evg cache clear [--json] removes cached results.
+# evg cache info [-o json] shows usage. evg cache clear [-o json] removes cached results.
 [cache]
 enabled = true
 max_entries = 1024  # Must be positive.

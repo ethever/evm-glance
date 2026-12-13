@@ -4,22 +4,18 @@
 
 用命令行工具（CLI）`evg` 或 Rust 库 `evm-glance` 只读查询以太坊虚拟机（EVM）兼容链上的代币。输入合约地址或内置简称可查看概览，追加账户地址可查余额。无需钱包、合约 ABI 文件或 API 密钥。
 
-![以太坊区块 26621583 的 WETH 概览](docs/terminal.png)
+![WETH 概览中的总供应量和合约自身余额使用科学计数法](docs/terminal.png)
 
 ```sh
-cargo install --locked --git https://github.com/ethever/evm-glance --tag v0.1.2 evm-glance-cli
+cargo install --locked --git https://github.com/ethever/evm-glance --tag v0.1.3 evm-glance-cli
 
 evg weth -b 26621583
-evg weth balanceOf 0 -b 26621031
+evg weth balanceOf 0 -b 26621031 -o value  # 1.088924170800877388827e21
 ```
 
-第一条查询逐行显示 `name`、`symbol`、`decimals`、`totalSupply` 和 `balanceOf(self)`。这里的 `self` 指 WETH 合约自身的地址。第二条查询把 `0` 补全为零地址，输出该地址的精确余额。
+第一条查询的概览中，`balanceOf(self)` 表示 WETH 合约自身的余额。第二条把 `0` 补全为零地址，按链上最小单位（base unit）显示该地址的精确余额，**1 WETH 对应 `1e18`**。
 
-```text
-weth.balanceOf 0x0000000000000000000000000000000000000000 = 1,088.924170800877388827
-```
-
-省略 `-b` 时读取最新区块。`evg wbnb` 自动选择 BNB Smart Chain，`evg -c base usdc` 指定 Base 网络。也可以直接运行 `evg 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2`。用 `evg --list` 离线查看[六条链上的内置简称](docs/tokens.md)。
+省略 `-b` 时，默认可能复用近 **12 小时**内的[缓存结果](#本地结果缓存)。运行 `evg weth --refresh` 可读取当前区块并更新缓存。用 `evg -h` 查看常用参数，`evg --help` 查看分组说明和示例，`evg --list` 离线查看[六条链上的内置简称](docs/tokens.md)。
 
 ## 查询单个字段
 
@@ -52,7 +48,7 @@ weth.balanceOf 0x0000000000000000000000000000000000000000 = 1,088.92417080087738
 ```sh
 evg usdc --basic
 evg usdc --account 0xdead --spender 1
-evg usdc --json --extended | jq '{code_size, self_balance, implementation, incomplete}'
+evg usdc -o json --extended | jq '{code_size, self_balance, implementation, incomplete}'
 ```
 
 终端概览的表头显示 `protocol`，下方分行列出 `chain`、`block` 和 `address`。所有字段使用同一区块高度。终端默认显示扩展字段，`--basic` 只查基础信息，`--extended` 可在 JSON 中加入扩展字段。
@@ -64,28 +60,48 @@ evg usdc --json --extended | jq '{code_size, self_balance, implementation, incom
 
 缺失值在终端保留原行并显示为 `—`，在 JSON 中为 `null`。真实的 `0`、`false` 和零地址照常显示。`incomplete: true` 表示部分扩展查询遇到节点错误。
 
-## 金额与管道
+## 输出格式与金额单位
 
-终端默认以彩色显示概览和单个字段。`--pretty` 强制使用表格。`--color` 和环境变量 `EVG_COLOR` 接受 `auto`、`never`、`always`。默认的 `auto` 在设置 `NO_COLOR=1` 或 `TERM=dumb` 时关闭颜色。
+`--output`（`-o`）选择输出形式，`--unit` 控制表格和单个值中的金额显示。
 
-重定向到文件或管道时，概览默认每行一个 JSON 对象，单个字段默认每行一个原值。JSON、`--raw` 和 `--units` 输出均不带颜色控制码或千位分隔符。
+| `--output` | 结果 |
+| --- | --- |
+| `auto`（默认） | 终端使用表格。管道（pipe）或文件中，概览输出 JSON，单个字段只输出值。未设置 `--unit` 或 `[display].unit` 时，管道中的单个金额保留原始整数。 |
+| `table` | 强制使用带字段名的终端视图，管道中也生效。 |
+| `json` | 每行一个对象，包含查询上下文。金额始终以最小单位的十进制字符串输出，忽略 `--unit`。 |
+| `value` | 每行只输出一个字段的值。金额使用选定单位，默认使用 `e*`，管道中也一样。 |
+
+终端默认用科学计数法（scientific notation）`e*` 显示**链上原始整数**。非零金额写作 `m` × 10ⁿ，尾数（mantissa）满足 `1 ≤ m < 10`，小数点前只有一位，所有有效数字均保留。零显示为 `0`。命令行中建议写成 `'e*'`，防止星号被展开为文件名。也可写 `default`。
+
+| `--unit` | 原始整数 `1233293000000000000` 的显示结果 | 含义 |
+| --- | --- | --- |
+| `'e*'` | `1.233293e18` | 自动计算指数 |
+| `e18` | `1.233293e18` | 固定指数，支持 `e0` 到 `e255` |
+| `e20` | `0.01233293e20` | 改变指数，金额保持不变 |
+| `token` | `1.233293` | 按合约的 `decimals()` 换算，此处为 18 位 |
+| `raw` | `1233293000000000000` | 最小单位的原始整数 |
+
+以上格式用于余额、授权额度、供应量、供应上限和持有数量，均不加千位分隔符。链 ID、区块高度、代币编号和 `decimals` 保持普通数字格式。使用 `token` 时，若合约未提供所需的小数位数，查询单个金额会报错，概览中该项显示为 `—`。已识别的非同质化代币（NFT）数量按整数显示。
+
+### 管道与批量查询
 
 ```sh
-evg usdc balanceOf 0xdead -b 26621010 --raw     # 57662888391
-evg usdc balanceOf 0xdead -b 26621010 --units   # 57662.888391
+evg usdc balanceOf 0xdead -b 26621010 -o value --unit raw    # 57662888391
+evg usdc balanceOf 0xdead -b 26621010 -o value --unit token  # 57662.888391
+evg usdc balanceOf 0xdead -b 26621010 --unit 'e*' | cat      # 5.7662888391e10
 evg weth | jq -r .total_supply
 printf 'weth\nwbnb\n' | evg - symbol
 evg --list -c ethereum | cut -f4 | evg - symbol
-evg usdc balanceOf - --json < holders.txt | jq -r '[.owner, .value] | @tsv'
+evg usdc balanceOf - -o json < holders.txt | jq -r '[.owner, .value] | @tsv'
 ```
 
-- `--raw` 输出原值，金额按最小单位计。`--units` 根据 `decimals()` 精确换算，取不到小数位数时报错。`--json` 附上链、区块和查询参数，金额用最小单位的十进制字符串表示。
-- 用一个 `-` 标出从标准输入（stdin）逐行读取的参数。空行跳过，错误和行号写入标准错误（stderr），其余行按输入顺序继续处理。
+- 用一个 `-` 标出从标准输入（stdin）逐行读取的参数。空行跳过，错误和行号写入标准错误（stderr），其余行按输入顺序继续处理。`--list -o value` 用制表符分隔网络、链 ID、简称和地址，管道默认使用此格式。
+- `--color` 和环境变量 `EVG_COLOR` 接受 `auto`、`never`、`always`。默认的 `auto` 在设置 `NO_COLOR=1` 或 `TERM=dumb` 时关闭颜色。JSON 和单个值不带颜色控制码。
 - 退出码 `0` 表示成功，`1` 表示查询或读写失败，`2` 表示用法或配置错误。批量查询返回出现过的最大退出码。
 
 ## 配置多个节点
 
-默认使用 [PublicNode](https://publicnode.com/endpoints) 的远程过程调用（RPC）节点。可重复传入 `-r`（`--rpc-url`），也可以用逗号分隔多个地址。以下示例假设本机有两个以太坊主网节点。
+默认使用 [PublicNode](https://publicnode.com/endpoints) 的远程过程调用（RPC）节点。可重复传入 `--rpc`（`-r`），也可以用逗号分隔多个地址。以下示例假设本机有两个以太坊主网节点。
 
 ```sh
 evg -c 1 -r http://127.0.0.1:8545 -r http://127.0.0.1:8546 --strategy race weth
@@ -102,6 +118,9 @@ evg -c 1 -r http://127.0.0.1:8545 -r http://127.0.0.1:8546 --strategy race weth
 ```toml
 strategy = "fallback"
 
+# [display]
+# unit = "e*"
+
 [cache]
 enabled = true
 max_entries = 1024
@@ -116,32 +135,37 @@ strategy = "round-robin"
 rpc = "http://127.0.0.1:9545"
 ```
 
+取消 `[display]` 和 `unit` 两行的注释即可设置常用单位。**这也会改变管道中单个金额的格式**，即使填的是 `unit = "e*"`。要让自动模式在管道中保留原始整数，请保留注释。命令行 `--unit` 优先于配置文件。
+
 命令行参数优先于环境变量，其次是配置文件和内置默认值。支持 `EVG_CHAIN`、`EVG_RPC_URLS`、`EVG_STRATEGY` 和 `EVG_CONFIG`，单个节点也可用 `ETH_RPC_URL`。配置多个地址时，`EVG_RPC_URLS` 用逗号分隔，优先于 `ETH_RPC_URL`。显式配置的节点列表会完全替代该链的公共默认节点。显式指定一个节点且未指定链时，`evg` 读取该节点的链 ID。配置多个节点时建议明确指定链，链 ID 不符的节点不会收到合约调用。
 
-同一批输入在每条链上固定一个区块高度（block height）。一次查询所需的余额、小数位数等由同一个节点返回。历史查询未命中缓存时，节点需要保留相应区块的状态。
+使用 `--refresh` 时，同一批输入在每条链上共用一个新读取的区块高度（block height），每条结果的所有字段由同一个节点返回。命中缓存的行可能来自不同高度。需要逐行比较时，用 `-b HEIGHT` 指定同一区块。历史查询未命中缓存时，节点需要保留相应区块的状态。
 
 ## 本地结果缓存
 
-默认启用缓存（cache），只保存成功且完整的查询结果。有效期（Time to Live，TTL）从写入起算，默认为 **12 小时**，命中缓存不会延长有效期。若配置文件的 `[cache]` 中已设置 `ttl_secs`，以配置值为准。
+从 v0.1.3 起，省略 `-b` 时，默认 **12 小时**的缓存（cache）有效期直接适用于同一查询。旧版会先询问节点当前高度，再查该高度的缓存。新版命中时**不发起任何 RPC 请求**，包括获取区块高度和链 ID。指定 `-b HEIGHT` 的查询单独缓存，命中后同样可以离线读取。
 
-缓存目录为 `$XDG_CACHE_HOME/evg/`，默认为 `~/.cache/evg/`。条目数或容量达到上限（1,024 条或 8 MiB）时，优先淘汰最久未使用的条目。`max_entries`、`ttl_secs` 必须为正整数，`max_bytes` 最小为 16,384 字节。结果可能包含账户地址，缓存不会明文保存 RPC 网址。
+命中时，表格显示原查询的区块高度，`cache` 行显示缓存已保存的时长，例如 `hit · 12s old`。JSON 仅在命中时添加 `"cache":{"hit":true,"age_secs":12}`。纯值输出仍只有所查字段。
 
 ```sh
-evg -c 1 -b 26621031 weth balanceOf 0 --raw
-evg -c 1 -b 26621031 weth zero --json   # 命中时可离线复用上一条结果
-evg cache info --json
-evg --no-cache weth balanceOf 0
-evg cache clear                         # 清空本地查询缓存
+evg weth balanceOf 0 --refresh       # 跳过缓存读取，查询节点并更新缓存
+evg weth zero -o json                # 复用同一余额，无需联系节点
+evg weth balanceOf 0 --no-cache      # 本次跳过缓存读写
+evg weth balanceOf 0 -b 26621031     # 该高度单独缓存
+evg cache info -o json
+evg cache clear                      # 清空本地查询缓存
 ```
 
-查询最新区块时，`evg` 先向节点确认当前高度，再查缓存，每次运行对每条链只确认一次。已知链且用 `-b` 指定高度时，命中缓存即可离线返回。CLI 版本、链、高度、节点列表及顺序、策略、合约、规范化后的查询和读取模式都相同，才能复用结果。上例中的 `0` 和 `zero` 指向同一个地址，`--raw` 和 `--json` 也都读取最小单位的余额。
+使用单个自定义节点且未指定链时，命中缓存所显示的链 ID 和区块高度来自上次实际查询。如果节点切换了网络或发生链重组，可用 `--refresh` 重新确认。刷新失败会返回错误，并保留原缓存条目。
 
-链重组可能改变同一高度的区块哈希（block hash），缓存无法检测这种变化。用 `--no-cache` 跳过本次缓存读写，或在 `[cache]` 下设置 `enabled = false` 关闭缓存。`evg cache info` 和 `evg cache clear` 均支持 `--json`，接入管道时默认输出 JSON。
+缓存按 CLI 版本、节点列表及顺序、策略、链选择、区块请求（`latest` 或指定高度）、代币、规范化后的查询和读取选项区分。上例中 `0` 和 `zero` 指向同一地址，默认设置下前两条命令可复用结果。
+
+只缓存成功且完整的查询结果。有效期（Time to Live，TTL）从写入起算，命中不会续期。可在 `[cache]` 下设置 `ttl_secs`（正整数，单位为秒），或以 `enabled = false` 关闭缓存。条目数或容量达到上限（默认 1,024 条或 8 MiB）时，优先淘汰最久未使用的条目。`max_entries` 必须为正整数，`max_bytes` 最小为 16,384 字节。缓存目录为 `$XDG_CACHE_HOME/evg/`，默认为 `~/.cache/evg/`。文件可能包含账户地址，缓存不会明文保存 RPC 网址。
 
 ## 在 Rust 中使用
 
 ```sh
-cargo add --git https://github.com/ethever/evm-glance --tag v0.1.2 evm-glance
+cargo add --git https://github.com/ethever/evm-glance --tag v0.1.3 evm-glance
 cargo add tokio --features macros,rt-multi-thread
 ```
 
