@@ -1,4 +1,4 @@
-//! Exercise the CLI through pipes, without a public RPC endpoint.
+//! Exercise the CLI through pipes and a pseudo-terminal, without a public RPC endpoint.
 use std::{
     io::Write,
     process::{Command, Output, Stdio},
@@ -16,8 +16,10 @@ use common::Server;
 
 const HEAD: &str = "0x2a";
 const WETH: Address = address!("c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2");
+const ONE: Address = address!("0000000000000000000000000000000000000001");
 const OWNER: Address = address!("1111111111111111111111111111111111111111");
 const SPENDER: Address = address!("2222222222222222222222222222222222222222");
+const ADMIN: Address = address!("3333333333333333333333333333333333333333");
 
 // Keep these wire expectations independent of the library's contract bindings.
 sol! {
@@ -25,6 +27,10 @@ sol! {
     function symbol() returns (string);
     function decimals() returns (uint8);
     function totalSupply() returns (uint256);
+    function owner() returns (address);
+    function paused() returns (bool);
+    function cap() returns (uint256);
+    function version() returns (string);
     function supportsInterface(bytes4) returns (bool);
     function balanceOf(address) returns (uint256);
     function allowance(address owner, address spender) returns (uint256);
@@ -36,6 +42,7 @@ sol! {
 
 #[derive(Debug)]
 struct Call {
+    method: &'static str,
     to: Address,
     input: String,
     response: Value,
@@ -43,6 +50,7 @@ struct Call {
 
 fn call<C: SolCall>(to: Address, method: C, result: C::Return) -> Call {
     Call {
+        method: "eth_call",
         to,
         input: hex::encode_prefixed(method.abi_encode()),
         response: json!({"result": hex::encode_prefixed(C::abi_encode_returns(&result))}),
@@ -51,9 +59,20 @@ fn call<C: SolCall>(to: Address, method: C, result: C::Return) -> Call {
 
 fn revert(to: Address, method: impl SolCall) -> Call {
     Call {
+        method: "eth_call",
         to,
         input: hex::encode_prefixed(method.abi_encode()),
         response: json!({"error": {"code": 3, "message": "execution reverted"}}),
+    }
+}
+
+fn storage(to: Address, slot: &str, address: Address) -> Call {
+    Call {
+        method: "eth_getStorageAt",
+        to,
+        input: slot.into(),
+        // A proxy address is right-aligned in a 32-byte storage word.
+        response: json!({"result": hex::encode_prefixed(address.into_word())}),
     }
 }
 
@@ -67,6 +86,9 @@ fn evg(args: &[&str], stdin: &str, block: &str, mut calls: Vec<Call>) -> Output 
         .env_remove("EVG_CHAIN")
         .env_remove("EVG_STRATEGY")
         .env_remove("EVG_RPC_URLS")
+        .env_remove("EVG_COLOR")
+        .env_remove("NO_COLOR")
+        .env("TERM", "xterm-256color")
         .env("NO_PROXY", "127.0.0.1")
         .env("no_proxy", "127.0.0.1")
         .stdin(Stdio::piped())
@@ -103,15 +125,20 @@ fn evg(args: &[&str], stdin: &str, block: &str, mut calls: Vec<Call>) -> Output 
                 assert_eq!(params[1], block);
                 json!({"result":"0x6000"})
             }
-            "eth_call" => {
-                assert_eq!(params[1], block);
-                let tx = &params[0];
-                let to: Address = tx["to"].as_str().unwrap().parse().unwrap();
-                let data = tx.get("input").or_else(|| tx.get("data")).unwrap();
+            method @ ("eth_call" | "eth_getStorageAt") => {
+                let (to, input, height) = if method == "eth_call" {
+                    let tx = &params[0];
+                    let data = tx.get("input").or_else(|| tx.get("data")).unwrap();
+                    (&tx["to"], data, &params[1])
+                } else {
+                    (&params[0], &params[1], &params[2])
+                };
+                assert_eq!(height, block);
+                let to: Address = to.as_str().unwrap().parse().unwrap();
                 // Parallel metadata calls can arrive in any order. Consume each once.
                 let i = calls
                     .iter()
-                    .position(|c| c.to == to && data == &c.input)
+                    .position(|c| c.method == method && c.to == to && input == &c.input)
                     .unwrap_or_else(|| panic!("unexpected call: {rpc}"));
                 calls.swap_remove(i).response
             }
@@ -130,8 +157,15 @@ fn stdout(out: Output) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
+fn pretty_weth(query: &[&str], calls: Vec<Call>) -> String {
+    let mut args = vec!["weth", "--pretty", "--color", "never"];
+    args.extend(query);
+    stdout(evg(&args, "", HEAD, calls))
+}
+
 fn json_line(out: Output, token: Address) -> Value {
     let text = stdout(out);
+    assert!(!text.contains('\x1b'));
     assert_eq!(text.lines().count(), 1);
     let doc: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(
@@ -142,23 +176,139 @@ fn json_line(out: Output, token: Address) -> Value {
     doc
 }
 
-#[test]
-fn piped_info_is_one_json_record_at_a_single_block() {
+fn weth_metadata() -> Vec<Call> {
     let erc165 = supportsInterfaceCall(supportsInterfaceCall::SELECTOR.into());
-    let calls = vec![
+    vec![
         call(WETH, nameCall, "Wrapped Ether".into()),
         call(WETH, symbolCall, "WETH".into()),
         call(WETH, decimalsCall, 18),
         call(WETH, totalSupplyCall, U256::MAX),
         call(WETH, erc165, false),
-    ];
-    let doc = json_line(evg(&["weth"], "", HEAD, calls), WETH);
+    ]
+}
+
+#[test]
+fn piped_info_is_one_json_record_at_a_single_block() {
+    let doc = json_line(evg(&["weth"], "", HEAD, weth_metadata()), WETH);
+    assert_eq!(doc.as_object().unwrap().len(), 8, "unexpected keys: {doc}");
     assert_eq!(doc["block"], 42);
     assert_eq!(doc["name"], "Wrapped Ether");
     assert_eq!(doc["symbol"], "WETH");
     assert_eq!(doc["protocol"], "erc20");
     assert_eq!(doc["decimals"], 18);
     assert_eq!(doc["total_supply"], U256::MAX.to_string());
+    let forced = evg(&["--color", "always", "weth"], "", HEAD, weth_metadata());
+    assert_eq!(json_line(forced, WETH), doc);
+}
+
+fn weth_extended() -> Vec<Call> {
+    let mut calls = weth_metadata();
+    calls.extend([
+        call(WETH, balanceOfCall(WETH), U256::from(1_234_567)),
+        call(WETH, ownerCall, OWNER),
+        call(WETH, pausedCall, false),
+        call(WETH, capCall, U256::MAX),
+        call(WETH, versionCall, "1.2".into()),
+        // ERC-1967 implementation and admin slots.
+        storage(
+            WETH,
+            "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc",
+            SPENDER,
+        ),
+        storage(
+            WETH,
+            "0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103",
+            ADMIN,
+        ),
+    ]);
+    calls
+}
+
+#[test]
+fn pretty_overview_includes_extra_reads_unless_basic_is_requested() {
+    let pretty = stdout(evg(&["weth", "--pretty"], "", HEAD, weth_extended()));
+    assert!(pretty.contains(&OWNER.to_string()), "{pretty}");
+    assert!(pretty.contains(&SPENDER.to_string()), "{pretty}");
+    let args = ["weth", "--pretty", "--basic"];
+    let basic = stdout(evg(&args, "", HEAD, weth_metadata()));
+    assert!(basic.contains("Wrapped Ether"));
+    assert!(!basic.contains(&OWNER.to_string()));
+}
+
+#[test]
+fn extended_json_includes_the_snapshot_fields_without_terminal_formatting() {
+    let args = [
+        "weth",
+        "--extended",
+        "--json",
+        "--color",
+        "always",
+        "-b",
+        "17",
+    ];
+    let doc = json_line(evg(&args, "", "0x11", weth_extended()), WETH);
+    assert_eq!(doc["block"], 17);
+    assert_eq!(doc["protocol"], "erc20");
+    assert_eq!(doc["code_size"], 2);
+    assert_eq!(doc["self_balance"], "1234567");
+    assert_eq!(doc["owner"], OWNER.to_string());
+    assert_eq!(doc["paused"], false);
+    assert_eq!(doc["cap"], U256::MAX.to_string());
+    assert_eq!(doc["version"], "1.2");
+    assert_eq!(doc["implementation"], SPENDER.to_string());
+    assert_eq!(doc["admin"], ADMIN.to_string());
+    assert_eq!(doc["proxy_style"], "erc1967");
+    assert_eq!(doc["incomplete"], false);
+}
+
+#[test]
+fn basic_overview_includes_the_requested_balance_and_allowance() {
+    let mut calls = weth_metadata();
+    calls.extend([
+        call(WETH, balanceOfCall(Address::ZERO), U256::ZERO),
+        call(
+            WETH,
+            allowanceCall {
+                owner: Address::ZERO,
+                spender: ONE,
+            },
+            U256::MAX,
+        ),
+    ]);
+    let args = [
+        "weth",
+        "--basic",
+        "--account",
+        "az",
+        "--spender",
+        "0x1",
+        "--json",
+    ];
+    let doc = json_line(evg(&args, "", HEAD, calls), WETH);
+    assert_eq!(doc["symbol"], "WETH");
+    assert!(doc.get("self_balance").is_none());
+    assert_eq!(
+        doc["account"],
+        json!({
+            "address": Address::ZERO.to_string(), "balance": "0",
+            "spender": ONE.to_string(), "allowance": U256::MAX.to_string(),
+        })
+    );
+}
+
+#[test]
+fn overview_options_reject_incompatible_queries() {
+    let owner = OWNER.to_string();
+    for args in [
+        &["weth", "--spender", &owner][..],
+        &["weth", "symbol", "--account", &owner],
+        &["weth", "--basic", "--extended"],
+    ] {
+        let out = evg(args, "", HEAD, vec![]);
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+        assert!(!out.stderr.is_empty());
+    }
 }
 
 #[test]
@@ -197,6 +347,36 @@ fn piped_balance_keeps_all_digits_and_json_canonicalizes_alias() {
 }
 
 #[test]
+fn pretty_balance_expands_addresses_and_preserves_all_fractional_digits() {
+    let zero = Address::ZERO.to_string();
+    let amount = U256::from(1_088_924_170_800_877_388_827_u128);
+    for (query, owner) in [
+        (&["balanceOf", zero.as_str()][..], Address::ZERO),
+        // A bare 40-digit address is hex, even when all its digits are numeric.
+        (&["1111111111111111111111111111111111111111"], OWNER),
+        (&["balance", "zero"], Address::ZERO),
+        (&["bal", "az"], Address::ZERO),
+        (&["0"], Address::ZERO),
+        (&["0x1"], ONE),
+        (&["1"], ONE),
+    ] {
+        let calls = vec![
+            call(WETH, balanceOfCall(owner), amount),
+            call(WETH, decimalsCall, 18),
+        ];
+        let text = pretty_weth(query, calls);
+        let line = format!("weth.balanceOf {owner} = 1,088.924170800877388827");
+        assert_eq!(text.lines().next(), Some(line.as_str()), "{query:?}");
+    }
+
+    let calls = vec![call(WETH, balanceOfCall(ONE), amount)];
+    assert_eq!(
+        stdout(evg(&["weth", "bal", "1"], "", HEAD, calls)),
+        format!("{amount}\n")
+    );
+}
+
+#[test]
 fn erc1155_balance_uses_the_two_argument_selector_and_full_width_id() {
     let args = [
         &SPENDER.to_string(),
@@ -226,6 +406,18 @@ fn allowance_encodes_owner_before_spender() {
     };
     let calls = vec![call(WETH, method, U256::from(123))];
     assert_eq!(stdout(evg(&args, "", HEAD, calls)), "123\n");
+
+    let method = allowanceCall {
+        owner: ONE,
+        spender: Address::ZERO,
+    };
+    let calls = vec![
+        call(WETH, method, U256::from(123)),
+        call(WETH, decimalsCall, 2),
+    ];
+    let text = pretty_weth(&["allowance", "1", "zero"], calls);
+    let line = format!("weth.allowance {ONE} {} = 1.23", Address::ZERO);
+    assert_eq!(text.lines().next(), Some(line.as_str()));
 }
 
 #[test]
@@ -299,7 +491,97 @@ fn nft_metadata_uses_erc165_even_when_a_collection_reports_supply() {
         supports(hex!("d9b67a26"), false),
     ];
     let text = stdout(evg(&[&token.to_string(), "--pretty"], "", HEAD, calls));
-    assert!(text.contains("Collection (ART)  ·  ERC-721"));
-    assert!(text.contains("200 (raw)"));
+    for cell in ["Collection", "ART", "ERC-721", "200 (raw)"] {
+        assert!(text.contains(cell), "missing {cell} in {text}");
+    }
+    assert!(text.contains('│'));
+    // In addition to both outer borders the overview separates groups of fields.
+    let rules = text
+        .lines()
+        .filter(|line| line.contains("──") || line.contains("══"))
+        .count();
+    assert!(rules >= 3, "{text}");
     assert!(!text.contains('\x1b'));
+}
+
+#[test]
+fn only_pretty_amounts_group_digits_and_accept_color_in_a_pipe() {
+    let supply = || call(WETH, totalSupplyCall, U256::from(1_234_567_891_234_u64));
+    let scaled = || vec![supply(), call(WETH, decimalsCall, 6)];
+    for mode in ["auto", "never", "always"] {
+        let args = ["weth", "supply", "--pretty", "--color", mode];
+        let text = stdout(evg(&args, "", HEAD, scaled()));
+        assert!(text.contains('│'), "{text}");
+        assert!(text.contains("1,234,567.891234"), "{text}");
+        assert_eq!(text.contains("\x1b["), mode == "always", "{text:?}");
+        if mode != "always" {
+            assert_eq!(
+                text.lines().next(),
+                Some("weth.totalSupply = 1,234,567.891234")
+            );
+        }
+    }
+
+    for flag in [None, Some("--raw")] {
+        let mut args = vec!["weth", "supply", "--color", "always"];
+        args.extend(flag);
+        assert_eq!(
+            stdout(evg(&args, "", HEAD, vec![supply()])),
+            "1234567891234\n"
+        );
+    }
+    let units = ["weth", "supply", "--units", "--color", "always"];
+    assert_eq!(stdout(evg(&units, "", HEAD, scaled())), "1234567.891234\n");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn auto_color_respects_the_terminal_and_explicit_overrides() {
+    // Only util-linux script supports these options. Other platforms still run
+    // the pipe tests above, which need no external utility.
+    if !Command::new("script")
+        .arg("--version")
+        .output()
+        .is_ok_and(|v| {
+            v.status.success() && String::from_utf8_lossy(&v.stdout).contains("util-linux")
+        })
+    {
+        return;
+    }
+    for (mode, term, no_color, expected) in [
+        ("auto", "xterm-256color", false, true),
+        ("auto", "xterm-256color", true, false),
+        ("auto", "dumb", false, false),
+        ("never", "xterm-256color", false, false),
+        ("always", "xterm-256color", true, true),
+    ] {
+        // Pass paths through the environment so spaces in the build path are harmless.
+        let mut pty = Command::new("script");
+        pty.args([
+            "-qec",
+            r#"exec "$EVG" --no-config --chain 1 --color "$MODE" weth address"#,
+            "/dev/null",
+        ])
+        .env_clear()
+        .env("SHELL", "/bin/sh")
+        .env("TERM", term)
+        .env("EVG", env!("CARGO_BIN_EXE_evg"))
+        .env("MODE", mode);
+        if no_color {
+            pty.env("NO_COLOR", "1");
+        }
+        let text = stdout(pty.output().unwrap());
+        assert!(text.contains(&WETH.to_string()), "{text:?}");
+        if !expected {
+            assert!(
+                text.starts_with(&format!("weth.address = {WETH}")),
+                "{text:?}"
+            );
+        }
+        assert_eq!(
+            text.contains("\x1b["),
+            expected,
+            "{mode} {term} NO_COLOR={no_color}: {text:?}"
+        );
+    }
 }
