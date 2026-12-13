@@ -16,7 +16,9 @@ const EXAMPLES: &str = "Examples:
   evg uniswap-v3 ADDRESS slot0                  Pool price, tick and state
   evg weth --unit 'e*'                         Scientific notation
   evg weth balanceOf 0 -o value --unit token    Balance in WETH
-  evg templates uniswap-v3                     List a template's queries
+  evg templates uniswap-v2                     List pair queries
+  evg templates uniswap-v2 name                Explain the LP token name
+  evg templates name                           Find templates supporting name
   evg completions bash                         Print a Bash completion script";
 
 const REFERENCE: &str = "Queries after evg TOKEN:
@@ -31,8 +33,13 @@ Use 0, zero or az for the zero address. OWNER and SPENDER also accept 40 hex
 digits, 0x-prefixed hex (1–40 digits) or a 160-bit unsigned decimal integer.
 Exactly 40 bare digits count as hex. IDs accept decimal or 0x-prefixed hex.
 
-Templates: evg TEMPLATE TARGET [QUERY]...
-  evg templates [NAME]      List templates or show one template's queries
+Offline help (no address needed):
+  evg templates                    List templates
+  evg templates TEMPLATE           Show queries, return types and meanings
+  evg templates TEMPLATE GETTER    Explain one query and show a runnable example
+  evg templates GETTER             Find the query across templates
+
+Read a contract: evg TEMPLATE TARGET [GETTER [ARGS...]]
   auto                      Detect the token interface (default)
   erc20, erc721, erc1155    Select a token interface explicitly
   uniswap-v2 ADDRESS        Pair reserves, cumulative prices and LP token state
@@ -67,7 +74,7 @@ pub(crate) enum Output {
     about = "Read EVM token and Uniswap pool state",
     override_usage = "evg [OPTIONS] [TOKEN] [QUERY]...
        evg [OPTIONS] TEMPLATE TARGET [QUERY]...
-       evg templates [NAME]
+       evg templates [TEMPLATE] [GETTER]
        evg completions SHELL",
     after_help = format!("{EXAMPLES}\n\nUse evg --help for all options and supported queries."),
     after_long_help = format!("{EXAMPLES}\n\n{REFERENCE}"),

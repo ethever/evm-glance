@@ -11,7 +11,7 @@ name = "evg"
 path = "src/main.rs"
 
 [dependencies]
-evm-glance = { path = "../evm-glance", version = "0.2.0" }
+evm-glance = { path = "../evm-glance", version = "0.2.1" }
 clap = { version = "4.5", features = ["derive", "env"] }
 clap_complete = { version = "4.6.12", features = ["unstable-dynamic"] }
 comfy-table = { version = "8", features = ["custom_styling"] }

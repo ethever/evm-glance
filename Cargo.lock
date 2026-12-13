@@ -1867,7 +1867,7 @@ dependencies = [
 
 [[package]]
 name = "evm-glance"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "alloy",
  "futures-util",
@@ -1878,7 +1878,7 @@ dependencies = [
 
 [[package]]
 name = "evm-glance-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "alloy",
  "axum",

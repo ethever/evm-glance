@@ -42,6 +42,11 @@ fn registration_and_completion_work_offline_in_all_five_shell_protocols() {
         let script = stdout(evg().args(["completions", shell]));
         assert!(script.contains("EVG_COMPLETE") && script.contains("evg"));
         assert_eq!(candidates(shell, &["erc20", TARGET, "bal"]), ["balanceOf"]);
+        assert_eq!(candidates(shell, &["templates", "na"]), ["name"]);
+        assert_eq!(
+            candidates(shell, &["templates", "v2", "ge"]),
+            ["getReserves"]
+        );
         assert_eq!(candidates(shell, &["--output", "j"]), ["json"]);
     }
     for args in [
@@ -58,6 +63,58 @@ fn registration_and_completion_work_offline_in_all_five_shell_protocols() {
                 .contains("evg completions")
         );
     }
+}
+
+#[test]
+fn lookup_suggests_each_canonical_name_once_and_stops_after_a_getter() {
+    let names = candidates("bash", &["templates", ""]);
+    for name in [
+        "erc20",
+        "uniswap-v2",
+        "uniswap-v3",
+        "name",
+        "balanceOf",
+        "getReserves",
+        "slot0",
+    ] {
+        assert_eq!(names.iter().filter(|s| *s == name).count(), 1, "{name}");
+    }
+    assert!(
+        !names
+            .iter()
+            .any(|s| matches!(s.as_str(), "weth" | "bal" | "supply"))
+    );
+    for words in [
+        &["templates", "name", ""][..],
+        &["templates", "erc20", "balanceOf", ""],
+    ] {
+        assert!(candidates("bash", words).iter().all(|s| s.starts_with('-')));
+    }
+}
+
+#[test]
+fn lookup_scopes_getters_to_the_selected_template_across_options() {
+    let complete = |words: &[&str]| candidates("bash", words);
+    assert_eq!(complete(&["templates", "uniswap-v2", "na"]), ["name"]);
+    assert_eq!(complete(&["templates", "erc20", "de"]), ["decimals"]);
+    assert_eq!(complete(&["templates", "erc721", "ow"]), ["ownerOf"]);
+    assert_eq!(complete(&["templates", "erc1155", "ur"]), ["uri"]);
+    assert_eq!(complete(&["templates", "auto", "bal"]), ["balanceOf"]);
+    assert_eq!(
+        complete(&["-o", "json", "templates", "v3", "sl"]),
+        ["slot0"]
+    );
+    assert_eq!(
+        complete(&["templates", "--color", "never", "v2", "ge"]),
+        ["getReserves"]
+    );
+    assert_eq!(
+        complete(&["templates", "uniswap-v3", "-o", "json", "tickB"]),
+        ["tickBitmap"]
+    );
+    assert!(complete(&["templates", "v3", "ge"]).is_empty());
+    assert!(complete(&["templates", "v2", "sl"]).is_empty());
+    assert_eq!(complete(&["templates", "name", "--output", "j"]), ["json"]);
 }
 
 #[test]

@@ -7,7 +7,7 @@
 ![WETH 概览中的总供应量和合约自身余额均以 e18 显示](docs/terminal.png)
 
 ```sh
-cargo install --locked --git https://github.com/ethever/evm-glance --tag v0.2.0 evm-glance-cli
+cargo install --locked --git https://github.com/ethever/evm-glance --tag v0.2.1 evm-glance-cli
 
 evg weth -b 26621992
 evg weth balanceOf 0 -b 26621993 -o value  # 1088.924170800877388827e18
@@ -21,16 +21,26 @@ WETH 有 18 位小数，`e18` 前面的数字就是 WETH 的数量。在区块 `
 
 ## 内置查询模板
 
-`evg [TEMPLATE] TARGET [GETTER [ARGS...]]` 省略读取函数时返回概览。代币可用完整合约地址或内置简称，查询 Uniswap 时传入交易对或流动性池的合约地址。
+用 `evg templates` 离线查看模板和读取函数。`uniswap-v2` 可简写为 `v2`，加上 `-j` 可输出 JSON，例如 `evg templates v2 name -j`。
 
 ```sh
 evg templates                  # 列出五个可显式指定的模板
-evg templates uniswap-v2       # 查看函数名及参数
-evg templates uniswap-v3 -o json
-evg erc20 usdc balanceOf 0
+evg templates uniswap-v2       # 列出 V2 的读取函数及参数
+evg templates uniswap-v2 name  # 查看函数签名（function signature）、用法和可直接运行的示例
+evg templates name             # 查找所有支持 name 的模板
 ```
 
-`evg templates` 系列命令均可离线使用。省略模板时默认使用 `auto`，例如 `evg weth` 和 `evg auto weth` 都会自动推断代币标准。显式指定模板会跳过协议识别，并限制可用的查询。模板无法验证合约是否来自官方部署或符合对应标准。
+最后一条命令会列出四个模板。合约提供 `name` 时，`erc20` 查询代币名称，`erc721` 和 `erc1155` 查询集合名称。在 `uniswap-v2` 中，`name() returns (string)` 返回交易对发行的流动性提供者（liquidity provider，LP）代币名称。
+
+链上查询用 `evg uniswap-v2 PAIR_ADDRESS name`。下例传入以太坊主网 USDC/WETH 交易对的合约地址，用 `-o value` 只输出 LP 代币名称。
+
+```sh
+evg uniswap-v2 0xB4e16d0168e52d35CaCD2c6185b44281Ec28C9Dc name -o value  # Uniswap V2
+```
+
+`evg [TEMPLATE] TARGET [GETTER [ARGS...]]` 省略读取函数时返回概览。代币可用完整合约地址或内置简称，例如 `evg erc20 usdc balanceOf 0`。查询 Uniswap 时传入交易对或流动性池的合约地址。
+
+省略模板时默认使用 `auto`，例如 `evg weth` 和 `evg auto weth` 都会自动推断代币标准。显式指定模板会跳过协议识别，并限制可用的查询。模板无法验证合约是否来自官方部署或符合对应标准。
 
 | 模板 | 合约地址或简称之后的参数示例 |
 | --- | --- |
@@ -56,7 +66,7 @@ evg -c 1 uniswap-v2 "$pair" balanceOf 0 -o value
 
 以太坊主网上这个 USDC/WETH 交易对的 [`getReserves`](https://github.com/Uniswap/v2-core/blob/master/contracts/interfaces/IUniswapV2Pair.sol) 返回 `reserve0`（USDC，6 位小数）、`reserve1`（WETH，18 位小数）和上次更新储备的时间戳 `blockTimestampLast`。三项都能单独查询。
 
-在区块 `26622337`，两项储备（reserves）在 JSON 中分别为 `"7893961759912"` 和 `"5320302420281181001456"`，对应表格中的 `7893961.759912e6` 和 `5320.302420281181001456e18`。合约记录的储备可能与实际余额不同。交易对本身发行流动性提供者（liquidity provider，LP）代币，因此 `balanceOf` 和 `totalSupply` 使用 LP 代币自己的小数位数。
+在区块 `26622337`，两项储备（reserves）在 JSON 中分别为 `"7893961759912"` 和 `"5320302420281181001456"`，对应表格中的 `7893961.759912e6` 和 `5320.302420281181001456e18`。合约记录的储备可能与实际余额不同。交易对本身发行 LP 代币，因此 `balanceOf` 和 `totalSupply` 使用 LP 代币自己的小数位数。
 
 ### Uniswap V3 流动性池
 
@@ -87,7 +97,7 @@ JSON 中的大整数和金额使用十进制字符串。单独查询元组（tup
 - **PowerShell** — `evg completions powershell | Out-String | Invoke-Expression`
 - **Elvish** — `eval (evg completions elvish | slurp)`
 
-输入 `evg erc20 usdc bal` 后按 Tab。当前安装的 `evg` 会根据上下文动态提供模板、内置简称、读取函数和选项。注册和补全均离线完成，不发起远程过程调用（RPC）。
+输入 `evg templates na` 或 `evg templates v2 na` 后按 Tab，可将 `na` 补全为 `name`。在 `evg erc20 usdc bal` 中，Tab 会将 `bal` 补全为 `balanceOf`。当前安装的 `evg` 会根据上下文提供模板、内置简称、读取函数和选项。注册和补全均离线完成，不发起远程过程调用（RPC）。
 
 ## 查询单个代币字段
 
@@ -245,7 +255,7 @@ evg cache clear                         # 清空本地查询缓存
 ## 在 Rust 中使用
 
 ```sh
-cargo add --git https://github.com/ethever/evm-glance --tag v0.2.0 evm-glance
+cargo add --git https://github.com/ethever/evm-glance --tag v0.2.1 evm-glance
 cargo add tokio --features macros,rt-multi-thread
 ```
 

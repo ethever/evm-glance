@@ -1,3 +1,5 @@
+pub(crate) mod templates;
+
 use AnsiColor::{Cyan, Green, Magenta, Red, Yellow};
 use clap::{ColorChoice, builder::styling::AnsiColor};
 use comfy_table::{
@@ -492,60 +494,6 @@ pub fn cache_info(info: &serde_json::Value, color: ColorChoice) -> String {
     t.add_row([p.key("Lifetime"), format!("{} s", info["ttl_secs"])]);
     t.add_row([p.key("File"), plain(info["path"].as_str().unwrap_or("—"))]);
     t.to_string()
-}
-
-pub fn templates(chosen: Option<Template>, json: bool, pretty: bool, color: ColorChoice) -> String {
-    let p = Palette::new(color);
-    if let Some(template) = chosen {
-        if json {
-            return serde_json::json!({"template":template.name(),"description":template.description(),
-                "getters":template.getters().iter().map(|(name,args)|serde_json::json!({"name":name,"arguments":args})).collect::<Vec<_>>()}).to_string();
-        }
-        if pretty {
-            let mut t = table();
-            t.set_header([p.key("getter"), p.key("arguments")]);
-            for (name, args) in template.getters() {
-                t.add_row([p.value(name), args.to_string()]);
-            }
-            return format!(
-                "{} · {}\n{t}",
-                p.value(template.name()),
-                template.description()
-            );
-        }
-        return template
-            .getters()
-            .iter()
-            .map(|(name, args)| {
-                if args.is_empty() {
-                    name.to_string()
-                } else {
-                    format!("{name}\t{args}")
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-    }
-    if json {
-        return serde_json::json!(
-            Template::ALL
-                .map(|t| serde_json::json!({"template":t.name(),"description":t.description()}))
-        )
-        .to_string();
-    }
-    if pretty {
-        let mut t = table();
-        t.set_header([p.key("template"), p.key("reads")]);
-        for template in Template::ALL {
-            t.add_row([p.value(template.name()), template.description().to_owned()]);
-        }
-        return t.to_string();
-    }
-    Template::ALL
-        .iter()
-        .map(|t| format!("{}\t{}", t.name(), t.description()))
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 pub fn list(cli: &Cli, out: &mut impl Write) -> io::Result<()> {

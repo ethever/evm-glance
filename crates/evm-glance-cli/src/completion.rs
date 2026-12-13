@@ -75,6 +75,20 @@ fn templates() -> Vec<CompletionCandidate> {
         .collect()
 }
 
+fn lookup_names() -> Vec<CompletionCandidate> {
+    // The same getter can have different arguments in different templates
+    // (e.g. balanceOf). A cross-template lookup takes just its name.
+    let getters = Template::ALL
+        .into_iter()
+        .flat_map(Template::getters)
+        .map(|&(name, _)| name)
+        .collect::<BTreeSet<_>>();
+    templates()
+        .into_iter()
+        .chain(getters.into_iter().map(CompletionCandidate::new))
+        .collect()
+}
+
 fn entries(chain: Option<u64>) -> Vec<CompletionCandidate> {
     templates()
         .into_iter()
@@ -115,9 +129,19 @@ fn command(words: impl Iterator<Item = OsString>) -> Command {
     let Some(token) = partial.get_one::<String>("token") else {
         return cmd;
     };
+    let mut fields = partial.get_many::<String>("query").into_iter().flatten();
     match token.as_str() {
         "cache" => return cmd.mut_arg("query", |a| a.value_parser(["info", "clear"])),
-        "templates" => return cmd.mut_arg("query", |a| a.add(ArgValueCandidates::new(templates))),
+        "templates" => {
+            cmd = cmd.mut_arg("query", |a| a.add(ArgValueCandidates::new(lookup_names)));
+            // Only a template name opens a second lookup position. Neither
+            // lookup form accepts a contract address or getter arguments.
+            if let Some(template) = fields.next().and_then(|s| Template::parse(s)) {
+                let names = template.getters().iter().map(|&(name, _)| name);
+                cmd = cmd.arg(Arg::new("getter").value_parser(PossibleValuesParser::new(names)));
+            }
+            return cmd;
+        }
         "completions" | "completion" => {
             return cmd.mut_arg("query", |a| {
                 a.value_parser(PossibleValuesParser::new(SHELLS.names()))
@@ -132,7 +156,6 @@ fn command(words: impl Iterator<Item = OsString>) -> Command {
         PossibleValuesParser::new(getters.iter().map(|&(name, args)| {
             PossibleValue::new(name).help((!args.is_empty()).then_some(args))
         }));
-    let mut fields = partial.get_many::<String>("query").into_iter().flatten();
     if let Some(template) = template {
         fields.next(); // explicit template consumes TARGET before the getter
         if matches!(template, Template::Erc20 | Template::Auto) {

@@ -7,7 +7,7 @@ English · [简体中文](README.zh-CN.md)
 ![WETH overview with totalSupply and balanceOf(self) both shown at e18](docs/terminal.png)
 
 ```sh
-cargo install --locked --git https://github.com/ethever/evm-glance --tag v0.2.0 evm-glance-cli
+cargo install --locked --git https://github.com/ethever/evm-glance --tag v0.2.1 evm-glance-cli
 
 evg weth -b 26621992
 evg weth balanceOf 0 -b 26621993 -o value  # 1088.924170800877388827e18
@@ -21,16 +21,26 @@ Without `-b`, a matching [cached result](#local-result-cache) can be **up to 12 
 
 ## Built-in templates
 
-`evg [TEMPLATE] TARGET [GETTER [ARGS...]]` reads an overview when you omit the getter. A token target can be a contract address or a built-in symbol. For pools, pass the pair or pool contract address.
+Browse templates and getters offline with `evg templates`. You can use `v2` for `uniswap-v2` and add `-j` for JSON, as in `evg templates v2 name -j`.
 
 ```sh
 evg templates                  # List the five explicit templates
-evg templates uniswap-v2       # Getters and argument names
-evg templates uniswap-v3 -o json
-evg erc20 usdc balanceOf 0
+evg templates uniswap-v2       # List V2 getters and their arguments
+evg templates uniswap-v2 name  # Show the signature, usage and a runnable example
+evg templates name             # Find all templates that offer name
 ```
 
-All `evg templates` commands work offline. Omitting the template selects `auto`. For example, `evg weth` and `evg auto weth` both infer the token standard. Explicit templates skip detection and constrain the available getters. They cannot verify a contract's provenance or compliance.
+The last command finds four templates. When available, `name` gives the token name for `erc20` and the collection name for `erc721` and `erc1155`. In `uniswap-v2`, `name() returns (string)` gives the name of the pair's liquidity provider (LP) token.
+
+Use `evg uniswap-v2 PAIR_ADDRESS name` for the on-chain query. This example prints just the LP token name for Ethereum's USDC/WETH pair.
+
+```sh
+evg uniswap-v2 0xB4e16d0168e52d35CaCD2c6185b44281Ec28C9Dc name -o value  # Uniswap V2
+```
+
+`evg [TEMPLATE] TARGET [GETTER [ARGS...]]` reads an overview when you omit the getter. Token targets can be contract addresses or built-in symbols, as in `evg erc20 usdc balanceOf 0`. For pools, pass the pair or pool contract address.
+
+Omitting the template selects `auto`. For example, `evg weth` and `evg auto weth` both infer the token standard. Explicit templates skip detection and constrain the available getters. They cannot verify a contract's provenance or compliance.
 
 | Template | Example query after the target |
 | --- | --- |
@@ -56,7 +66,7 @@ evg -c 1 uniswap-v2 "$pair" balanceOf 0 -o value
 
 For this Ethereum USDC/WETH pair, [`getReserves`](https://github.com/Uniswap/v2-core/blob/master/contracts/interfaces/IUniswapV2Pair.sol) returns `reserve0` (USDC, 6 decimals), `reserve1` (WETH, 18 decimals) and `blockTimestampLast`. Each is also available separately.
 
-At block `26622337`, JSON reports `"7893961759912"` and `"5320302420281181001456"` for the two reserves. The table displays `7893961.759912e6` and `5320.302420281181001456e18`. Stored reserves can differ from actual balances. The pair issues its own liquidity provider (LP) token, so `balanceOf` and `totalSupply` use the LP token's decimals.
+At block `26622337`, JSON reports `"7893961759912"` and `"5320302420281181001456"` for the two reserves. The table displays `7893961.759912e6` and `5320.302420281181001456e18`. Stored reserves can differ from actual balances. The pair issues its own LP token, so `balanceOf` and `totalSupply` use the LP token's decimals.
 
 ### Uniswap V3 pool
 
@@ -87,7 +97,7 @@ Keep `evg` on `PATH`. Run the command for your shell and add it to the shell's s
 - **PowerShell** — `evg completions powershell | Out-String | Invoke-Expression`
 - **Elvish** — `eval (evg completions elvish | slurp)`
 
-Type `evg erc20 usdc bal` and press Tab. Suggestions for templates, symbols, getters and options come from the installed binary. Both registration and completion work offline with zero RPC calls.
+Type `evg templates na` or `evg templates v2 na` and press Tab to complete `name`. In `evg erc20 usdc bal`, Tab completes `balanceOf`. The installed binary supplies suggestions for templates, symbols, getters and options. Registration and completion both work offline.
 
 ## Query a token field
 
@@ -259,7 +269,7 @@ Only complete, successful reads are stored. The lifetime starts at insertion and
 ## Embed the Rust library
 
 ```sh
-cargo add --git https://github.com/ethever/evm-glance --tag v0.2.0 evm-glance
+cargo add --git https://github.com/ethever/evm-glance --tag v0.2.1 evm-glance
 cargo add tokio --features macros,rt-multi-thread
 ```
 

@@ -205,12 +205,15 @@ fn list_and_invalid_template_queries_are_offline() {
     }
     let detail = f.json(&["templates", "v3", "-j"], vec![]);
     assert_eq!(detail["template"], V3);
-    assert!(
-        detail["getters"]
-            .as_array()
-            .unwrap()
-            .contains(&json!({"name": "ticks", "arguments": "TICK"}))
-    );
+    let ticks = detail["getters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["name"] == "ticks")
+        .unwrap();
+    assert_eq!(ticks["arguments"], "TICK");
+    assert_eq!(ticks["returns"], "tuple");
+    assert!(ticks["example"].as_str().unwrap().contains("ticks -60"));
     for args in [
         &["templates", "unknown"][..],
         &["templates", "-o", "value"],
@@ -236,6 +239,72 @@ fn list_and_invalid_template_queries_are_offline() {
     ] {
         f.run(args, vec![], 2);
     }
+}
+
+#[test]
+fn template_help_explains_the_lp_name_and_shows_a_runnable_read_offline() {
+    let f = Fixture::new();
+    // Neither an invalid config nor an unreachable RPC should block discovery.
+    let help = f.run(
+        &["--config", "/missing/evg.toml", "templates", V2, "name"],
+        vec![],
+        0,
+    );
+    assert!(help.contains("LP token name") && help.contains("name() returns (string)"));
+    assert!(help.contains("evg uniswap-v2 PAIR_ADDRESS name"));
+    assert!(help.contains("evg uniswap-v2 0xB4e16d0168e52d35CaCD2c6185b44281Ec28C9Dc name -c 1"));
+    let list = f.run(&["templates", V2, "-o", "table"], vec![], 0);
+    assert!(list.contains("evg templates uniswap-v2 name") && list.contains("PAIR_ADDRESS"));
+    assert!(
+        list.lines()
+            .any(|l| l.contains("LP token name") && l.contains("string"))
+    );
+    let plain = f.run(&["templates", V2], vec![], 0);
+    assert!(plain.lines().any(|l| l == "balanceOf\tOWNER"));
+    assert!(!plain.contains("evg ") && !plain.contains('\x1b'));
+    let reserve = f.json(&["templates", "v2", "reserve0", "-j"], vec![]);
+    assert_eq!(reserve["returns"], "uint112");
+    assert!(
+        reserve["signature"]
+            .as_str()
+            .unwrap()
+            .contains("getReserves()")
+    );
+}
+
+#[test]
+fn reverse_lookup_keeps_per_template_meanings_and_arguments() {
+    let f = Fixture::new();
+    let matches = f.json(&["templates", "name", "-j"], vec![]);
+    let matches = matches.as_array().unwrap();
+    assert_eq!(
+        matches
+            .iter()
+            .map(|g| g["template"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["erc20", "erc721", "erc1155", V2]
+    );
+    assert_eq!(matches[3]["description"], "LP token name");
+    let detail = f.json(&["templates", "v2", "NAME", "-j"], vec![]);
+    assert_eq!(detail, matches[3]);
+    let balances = f.json(&["templates", "bal", "-j"], vec![]);
+    assert_eq!(balances[0]["arguments"], "OWNER");
+    assert_eq!(balances[2]["arguments"], "OWNER ID");
+    let table = f.run(&["templates", "name", "-o", "table"], vec![], 0);
+    assert!(table.contains("evg uniswap-v2 PAIR_ADDRESS name"));
+    assert!(!table.contains("uniswap-v3"));
+}
+
+#[test]
+fn confusing_help_and_reads_reports_a_correction_without_rpc() {
+    let f = Fixture::new();
+    let error = f.run(&[V2, "name"], vec![], 2);
+    assert!(error.contains("evg uniswap-v2 PAIR_ADDRESS name"));
+    assert!(error.contains("evg templates uniswap-v2 name"));
+    let error = f.run(&["templates", V3, "name"], vec![], 2);
+    assert!(error.contains("evg templates uniswap-v3"));
+    let error = f.run(&["templates", V2, "balanceOf", "1"], vec![], 2);
+    assert!(error.contains("evg TEMPLATE TARGET GETTER"));
 }
 
 #[test]

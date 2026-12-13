@@ -2,6 +2,7 @@ mod args;
 mod cache;
 mod completion;
 mod config;
+mod getter_help;
 mod output;
 mod pool_query;
 mod query;
@@ -282,27 +283,9 @@ async fn run(mut cli: Cli) -> Result<u8, Error> {
         return result;
     }
     if cli.token.as_deref() == Some("templates") {
-        if cli.raw || cli.units || cli.unit.is_some() || cli.output == Some(Output::Value) {
-            return Err(Error::Usage(
-                "expected evg templates [NAME] [-o auto|table|json]".into(),
-            ));
-        }
-        let chosen = match cli.query.as_slice() {
-            [] => None,
-            [name] => Some(Template::parse(name).ok_or_else(|| {
-                Error::Usage(format!("unknown template {name:?}; use evg templates"))
-            })?),
-            _ => return Err(Error::Usage("expected evg templates [NAME]".into())),
-        };
-        let json = cli.json || cli.output == Some(Output::Json);
-        let pretty = cli.pretty
-            || cli.output == Some(Output::Table)
-            || (!json && io::stdout().is_terminal());
-        writeln!(
-            io::stdout().lock(),
-            "{}",
-            output::templates(chosen, json, pretty, cli.color)
-        )?;
+        // All discovery forms are local, including examples and reverse lookup.
+        let help = output::templates::render(&cli).map_err(Error::Usage)?;
+        writeln!(io::stdout().lock(), "{help}")?;
         return Ok(0);
     }
     if cli.list {
@@ -319,11 +302,23 @@ async fn run(mut cli: Cli) -> Result<u8, Error> {
     let selected = cli.token.as_deref().and_then(Template::parse);
     let template = selected.unwrap_or_default();
     if selected.is_some() {
-        if cli.query.is_empty() {
+        let Some(target) = cli.query.first() else {
             return Err(Error::Usage(format!(
-                "expected evg {} TARGET [GETTER ...]; use evg templates {}",
-                template.name(),
-                template.name()
+                "missing {target}\n  Read  evg {name} {target} [GETTER ...]\n  Help  evg templates {name}",
+                name = template.name(),
+                target = template.target()
+            )));
+        };
+        // A getter supplied in the target position is a common mix-up
+        // with offline help. A real built-in ticker always takes priority.
+        if let Some((getter, args)) = template.getter(target)
+            && evm_glance::default_chain(target).is_none()
+        {
+            return Err(Error::Usage(format!(
+                "missing {target} before {getter}\n  Read  evg {name} {target} {query}\n  Help  evg templates {name} {getter}",
+                name = template.name(),
+                target = template.target(),
+                query = format!("{getter} {args}").trim_end()
             )));
         }
         cli.token = Some(cli.query.remove(0));

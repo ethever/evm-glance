@@ -70,6 +70,32 @@ impl Template {
         matches!(self, Self::UniswapV2 | Self::UniswapV3)
     }
 
+    /// Placeholder for the contract being read, separate from the method's inputs.
+    pub fn target(self) -> &'static str {
+        match self {
+            Self::UniswapV2 => "PAIR_ADDRESS",
+            Self::UniswapV3 => "POOL_ADDRESS",
+            Self::Erc721 | Self::Erc1155 => "ADDRESS",
+            Self::Auto | Self::Erc20 => "TOKEN",
+        }
+    }
+
+    /// Accept the same spelling variants as on-chain reads, but show one
+    /// canonical spelling in help, completions and scripts.
+    pub fn getter(self, input: &str) -> Option<(&'static str, &'static str)> {
+        let name = match input.to_ascii_lowercase().as_str() {
+            "addr" => "address",
+            "supply" => "totalSupply",
+            "balance" | "bal" => "balanceOf",
+            "owner" => "ownerOf",
+            _ => input,
+        };
+        self.getters()
+            .iter()
+            .copied()
+            .find(|(candidate, _)| candidate.eq_ignore_ascii_case(name))
+    }
+
     /// Canonical getter names and their positional arguments. An empty
     /// argument string means no arguments; aliases stay out of the quick list.
     pub fn getters(self) -> &'static [(&'static str, &'static str)] {
