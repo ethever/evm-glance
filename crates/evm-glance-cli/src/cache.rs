@@ -24,7 +24,7 @@ impl Default for Settings {
             enabled: true,
             max_entries: 1024,
             max_bytes: 8 * 1024 * 1024,
-            ttl_secs: 60,
+            ttl_secs: 43_200, // 12 hours
         }
     }
 }

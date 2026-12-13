@@ -160,82 +160,74 @@ impl Summary {
     fn pretty(&self, r: &Record, p: Palette) -> String {
         let (info, extra) = self.parts();
         let mut t = table();
-        let name = plain(info.name.as_deref().unwrap_or("Unnamed contract"));
-        let symbol = info.symbol.as_deref().map(plain).unwrap_or_default();
-        let title = if symbol.is_empty() {
-            name
-        } else {
-            format!("{name} ({symbol})")
-        };
         let protocol = info.protocol.to_string().replace("erc", "ERC-");
-        t.set_header([p.paint(protocol, Cyan, true), p.paint(title, Green, true)]);
+        t.set_header([p.key("protocol"), p.paint(protocol, Cyan, true)]);
         r.context(&mut t, p);
+        // Keep a stable set of fields. Missing is distinct from a returned
+        // zero amount, false flag or zero address. Escape contract strings
+        // before adding our own terminal styles.
+        let missing = || p.paint("—", AnsiColor::BrightBlack, false);
         let amount = |v| match info.decimals {
-            Some(n) => {
-                let digits = format_amount(v, n).separate_with_commas();
-                if symbol.is_empty() {
-                    digits
-                } else {
-                    format!("{digits} {symbol}")
-                }
-            }
+            Some(n) => format_amount(v, n).separate_with_commas(),
             None => format!("{v} (raw)"),
         };
-        if let Some(n) = info.decimals {
-            t.add_row([p.key("Decimals"), n.to_string()]);
-        }
-        if let Some(v) = info.total_supply {
-            t.add_row([p.key("Total supply"), p.value(amount(v))]);
-        }
+        let optional_amount = |v: Option<_>| v.map_or_else(missing, |v| p.value(amount(v)));
+        let optional_address = |v: Option<_>| v.map_or_else(missing, |a| p.address(a));
+        t.add_row([
+            p.key("name"),
+            info.name
+                .as_deref()
+                .map_or_else(missing, |v| p.value(plain(v))),
+        ]);
+        t.add_row([
+            p.key("symbol"),
+            info.symbol
+                .as_deref()
+                .map_or_else(missing, |v| p.value(plain(v))),
+        ]);
+        t.add_row([
+            p.key("decimals"),
+            info.decimals.map_or_else(missing, |n| n.to_string()),
+        ]);
+        t.add_row([p.key("totalSupply"), optional_amount(info.total_supply)]);
         if let Some(a) = &self.account {
-            t.add_row([p.key("Account"), p.address(a.address)]);
-            t.add_row([p.key("Balance"), p.value(amount(a.balance))]);
+            t.add_row([p.key("account"), p.address(a.address)]);
+            t.add_row([p.key("balanceOf(account)"), p.value(amount(a.balance))]);
             if let Some((spender, v)) = a.approval {
-                t.add_row([p.key("Spender"), p.address(spender)]);
-                t.add_row([p.key("Allowance"), p.value(amount(v))]);
+                t.add_row([p.key("spender"), p.address(spender)]);
+                t.add_row([p.key("allowance(account,spender)"), p.value(amount(v))]);
             }
         }
         if let Some(o) = extra {
-            if let Some(v) = o.self_balance {
-                t.add_row([p.key("Contract holds"), amount(v)]);
-            }
+            t.add_row([p.key("balanceOf(self)"), optional_amount(o.self_balance)]);
             let ext = |label| p.paint(label, Magenta, false);
+            t.add_row([ext("codeSize"), format!("{} bytes", o.code_size)]);
             t.add_row([
-                ext("Runtime code"),
-                format!("{} bytes", o.code_size.separate_with_commas()),
+                ext("version"),
+                o.version.as_deref().map_or_else(missing, plain),
             ]);
-            if let Some(v) = &o.version {
-                t.add_row([ext("Version"), plain(v)]);
-            }
-            if let Some(paused) = o.paused {
-                let status = if paused {
-                    p.paint("Yes", Red, true)
+            let paused = o.paused.map_or_else(missing, |v| {
+                if v {
+                    p.paint("true", Red, true)
                 } else {
-                    p.value("No")
-                };
-                t.add_row([ext("Paused"), status]);
-            }
-            if let Some(v) = o.cap {
-                t.add_row([ext("Supply cap"), amount(v)]);
-            }
-            if let Some(a) = o.owner {
-                t.add_row([ext("Owner"), p.address(a)]);
-            }
-            if let Some(style) = o.proxy_style {
-                let layout = match style {
-                    ProxyStyle::Erc1967 => "ERC-1967",
-                    ProxyStyle::ZeppelinOs => "ZeppelinOS",
-                };
-                t.add_row([ext("Proxy layout"), layout.to_owned()]);
-            }
-            if let Some(a) = o.implementation {
-                t.add_row([ext("Implementation"), p.address(a)]);
-            }
-            if let Some(a) = o.admin {
-                t.add_row([ext("Proxy admin"), p.address(a)]);
-            }
+                    p.value("false")
+                }
+            });
+            t.add_row([ext("paused"), paused]);
+            t.add_row([ext("cap"), optional_amount(o.cap)]);
+            t.add_row([ext("owner"), optional_address(o.owner)]);
+            let layout = o.proxy_style.map_or_else(missing, |style| match style {
+                ProxyStyle::Erc1967 => "ERC-1967".into(),
+                ProxyStyle::ZeppelinOs => "ZeppelinOS".into(),
+            });
+            t.add_row([ext("proxy.layout"), layout]);
+            t.add_row([
+                ext("proxy.implementation"),
+                optional_address(o.implementation),
+            ]);
+            t.add_row([ext("proxy.admin"), optional_address(o.admin)]);
             if o.incomplete {
-                t.add_row([ext("RPC"), p.paint("Some extra reads failed", Yellow, true)]);
+                t.add_row([ext("incomplete"), p.paint("true", Yellow, true)]);
             }
         }
         t.to_string()
@@ -253,14 +245,13 @@ pub struct Record {
 impl Record {
     fn context(&self, table: &mut Table, p: Palette) {
         let id = self.chain_id;
-        let mut network =
-            chain(id).map_or_else(|| format!("chain {id}"), |c| format!("{} ({id})", c.name));
+        let network = chain(id).map_or_else(|| id.to_string(), |c| format!("{} ({id})", c.name));
+        table.add_row([p.key("chain"), network]);
         if let Some(b) = self.block {
-            network.push_str(&format!("  ·  block {}", b.separate_with_commas()));
+            table.add_row([p.key("block"), b.to_string()]);
         }
-        table.add_row([p.key("Network"), network]);
         if self.query != Query::Address {
-            table.add_row([p.key("Contract"), p.address(self.address)]);
+            table.add_row([p.key("address"), p.address(self.address)]);
         }
     }
 
@@ -285,7 +276,7 @@ impl Record {
         let value = p.value(units.map_or_else(|| plain(raw), |v| plain(v).separate_with_commas()));
         let mut t = table();
         if units.is_some_and(|n| n != raw) {
-            t.add_row([p.key("Raw"), plain(raw)]);
+            t.add_row([p.key("raw"), plain(raw)]);
         }
         self.context(&mut t, p);
         format!("{call}{args} = {value}\n{t}")
