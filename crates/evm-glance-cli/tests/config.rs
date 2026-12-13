@@ -89,9 +89,11 @@ fn flags_override_environment_then_xdg_chain_settings() {
     check(&server, &mut evg(home), "/file");
     check(&server, evg(home).env("ETH_RPC_URL", &legacy), "/legacy");
     check(&server, evg(home).envs(vars), "/env");
-    let mut cmd = evg(home);
-    cmd.envs(vars).arg("-r").arg(format!("{url}/cli"));
-    check(&server, &mut cmd, "/cli");
+    for flag in ["--rpc", "-r", "--rpc-url"] {
+        let mut cmd = evg(home);
+        cmd.envs(vars).arg(flag).arg(format!("{url}/cli"));
+        check(&server, &mut cmd, "/cli");
+    }
 }
 
 #[test]

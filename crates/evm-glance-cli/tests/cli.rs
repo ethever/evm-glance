@@ -76,11 +76,15 @@ fn storage(to: Address, slot: &str, address: Address) -> Call {
     }
 }
 
-fn evg(args: &[&str], stdin: &str, block: &str, mut calls: Vec<Call>) -> Output {
+fn evg(args: &[&str], stdin: &str, block: &str, calls: Vec<Call>) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_evg"));
+    cmd.arg("--no-cache").args(args);
+    run(&mut cmd, stdin, block, calls)
+}
+
+fn run(cmd: &mut Command, stdin: &str, block: &str, mut calls: Vec<Call>) -> Output {
     let server = Server::new();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_evg"))
-        .arg("--no-cache")
-        .args(args)
+    let mut child = cmd
         .env("XDG_CONFIG_HOME", env!("CARGO_MANIFEST_DIR"))
         .env("ETH_RPC_URL", format!("http://{}", server.addr))
         .env_remove("EVG_CONFIG")
@@ -187,20 +191,20 @@ fn json_line(out: Output, token: Address) -> Value {
     doc
 }
 
-fn weth_metadata() -> Vec<Call> {
+fn weth_metadata(supply: U256) -> Vec<Call> {
     let erc165 = supportsInterfaceCall(supportsInterfaceCall::SELECTOR.into());
     vec![
         call(WETH, nameCall, "Wrapped Ether".into()),
         call(WETH, symbolCall, "WETH".into()),
         call(WETH, decimalsCall, 18),
-        call(WETH, totalSupplyCall, U256::MAX),
+        call(WETH, totalSupplyCall, supply),
         call(WETH, erc165, false),
     ]
 }
 
 #[test]
 fn piped_info_is_one_json_record_at_a_single_block() {
-    let doc = json_line(evg(&["weth"], "", HEAD, weth_metadata()), WETH);
+    let doc = json_line(evg(&["weth"], "", HEAD, weth_metadata(U256::MAX)), WETH);
     assert_eq!(doc.as_object().unwrap().len(), 8, "unexpected keys: {doc}");
     assert_eq!(doc["block"], 42);
     assert_eq!(doc["name"], "Wrapped Ether");
@@ -208,12 +212,13 @@ fn piped_info_is_one_json_record_at_a_single_block() {
     assert_eq!(doc["protocol"], "erc20");
     assert_eq!(doc["decimals"], 18);
     assert_eq!(doc["total_supply"], U256::MAX.to_string());
-    let forced = evg(&["--color", "always", "weth"], "", HEAD, weth_metadata());
+    let args = ["--color", "always", "--unit", "e18", "weth"];
+    let forced = evg(&args, "", HEAD, weth_metadata(U256::MAX));
     assert_eq!(json_line(forced, WETH), doc);
 }
 
-fn weth_extended(cap: U256) -> Vec<Call> {
-    let mut calls = weth_metadata();
+fn weth_extended(supply: U256, cap: U256) -> Vec<Call> {
+    let mut calls = weth_metadata(supply);
     calls.extend([
         call(WETH, balanceOfCall(WETH), U256::from(1_234_567)),
         call(WETH, ownerCall, OWNER),
@@ -237,20 +242,59 @@ fn weth_extended(cap: U256) -> Vec<Call> {
 
 #[test]
 fn pretty_overview_includes_extra_reads_unless_basic_is_requested() {
-    let pretty = pretty_weth(&[], weth_extended(U256::ZERO));
+    let one_weth = U256::from(1_000_000_000_000_000_000_u64);
+    let pretty = pretty_weth(&[], weth_extended(one_weth, U256::ZERO));
     assert_row(&pretty, "name", "Wrapped Ether");
     assert_row(&pretty, "symbol", "WETH");
+    assert_row(&pretty, "chain", "ethereum (1)");
+    assert_row(&pretty, "block", "42");
+    assert_row(&pretty, "codeSize", "2 bytes");
     assert_row(&pretty, "decimals", "18");
-    assert_row(&pretty, "balanceOf(self)", "0.000000000001234567");
+    assert_row(&pretty, "totalSupply", "1e18");
+    assert_row(&pretty, "balanceOf(self)", "1.234567e6");
     assert_row(&pretty, "paused", "false");
     assert_row(&pretty, "cap", "0");
     assert!(pretty.contains(&OWNER.to_string()), "{pretty}");
     assert!(pretty.contains(&SPENDER.to_string()), "{pretty}");
-    let args = ["weth", "--pretty", "--basic"];
-    let basic = stdout(evg(&args, "", HEAD, weth_metadata()));
+    let args = ["weth", "-p", "--basic"];
+    let basic = stdout(evg(&args, "", HEAD, weth_metadata(one_weth)));
     assert_row(&basic, "name", "Wrapped Ether");
     assert!(!basic.contains("balanceOf(self)"));
     assert!(!basic.contains(&OWNER.to_string()));
+}
+
+#[test]
+fn table_uses_the_same_exponent_for_every_amount_including_account_fields() {
+    let mut calls = weth_extended(U256::from(10_000), U256::from(15_000));
+    calls.extend([
+        call(WETH, balanceOfCall(Address::ZERO), U256::from(12)),
+        call(
+            WETH,
+            allowanceCall {
+                owner: Address::ZERO,
+                spender: ONE,
+            },
+            U256::from(300),
+        ),
+    ]);
+    let args = [
+        "weth",
+        "--output",
+        "table",
+        "--unit",
+        "e3",
+        "--account",
+        "0",
+        "--spender",
+        "1",
+    ];
+    let text = stdout(evg(&args, "", HEAD, calls));
+    assert_row(&text, "totalSupply", "10e3");
+    assert_row(&text, "balanceOf(account)", "0.012e3");
+    assert_row(&text, "allowance(account,spender)", "0.3e3");
+    assert_row(&text, "balanceOf(self)", "1234.567e3");
+    assert_row(&text, "cap", "15e3");
+    assert_row(&text, "version", "1.2");
 }
 
 #[test]
@@ -258,13 +302,19 @@ fn extended_json_includes_the_snapshot_fields_without_terminal_formatting() {
     let args = [
         "weth",
         "--extended",
-        "--json",
+        "--output",
+        "json",
+        "--unit",
+        "e20",
         "--color",
         "always",
         "-b",
         "17",
     ];
-    let doc = json_line(evg(&args, "", "0x11", weth_extended(U256::MAX)), WETH);
+    let doc = json_line(
+        evg(&args, "", "0x11", weth_extended(U256::MAX, U256::MAX)),
+        WETH,
+    );
     assert_eq!(doc["block"], 17);
     assert_eq!(doc["protocol"], "erc20");
     assert_eq!(doc["code_size"], 2);
@@ -281,7 +331,7 @@ fn extended_json_includes_the_snapshot_fields_without_terminal_formatting() {
 
 #[test]
 fn basic_overview_includes_the_requested_balance_and_allowance() {
-    let mut calls = weth_metadata();
+    let mut calls = weth_metadata(U256::MAX);
     calls.extend([
         call(WETH, balanceOfCall(Address::ZERO), U256::ZERO),
         call(
@@ -315,12 +365,16 @@ fn basic_overview_includes_the_requested_balance_and_allowance() {
 }
 
 #[test]
-fn overview_options_reject_incompatible_queries() {
+fn invalid_options_and_incompatible_queries_report_usage_errors() {
     let owner = OWNER.to_string();
     for args in [
         &["weth", "--spender", &owner][..],
         &["weth", "symbol", "--account", &owner],
         &["weth", "--basic", "--extended"],
+        &["weth", "-o", "value"],
+        &["weth", "supply", "--unit", "e256"],
+        &["weth", "supply", "--unit", "e18", "--raw"],
+        &["weth", "supply", "--output", "json", "-p"],
     ] {
         let out = evg(args, "", HEAD, vec![]);
         assert_eq!(out.status.code(), Some(2), "{out:?}");
@@ -357,11 +411,54 @@ fn piped_balance_keeps_all_digits_and_json_canonicalizes_alias() {
     let out = evg(&["weth", "balanceOf", &owner], "", HEAD, balance());
     assert_eq!(stdout(out), format!("{}\n", U256::MAX));
 
-    let args = ["--json", "-b", "17", "weth", "balance", &owner];
+    let out = evg(&["weth", &owner, "-o", "value"], "", HEAD, balance());
+    assert_eq!(
+        stdout(out),
+        "1.15792089237316195423570985008687907853269984665640564039457584007913129639935e77\n"
+    );
+
+    // A JSON consumer always gets the raw decimal string. Even a token
+    // preference cannot require an additional decimals() call here.
+    let args = [
+        "-j", "--unit", "token", "-b", "17", "weth", "balance", &owner,
+    ];
     let doc = json_line(evg(&args, "", "0x11", balance()), WETH);
     assert_eq!(doc["block"], 17);
     assert_eq!(doc["field"], "balanceOf");
     assert_eq!(doc["value"], U256::MAX.to_string());
+}
+
+#[test]
+fn explicit_units_format_piped_amounts_without_rounding_or_grouping() {
+    let amount = U256::from(12_345_678_901_234_567_890_u64);
+    for (unit, expected) in [
+        ("e*", "1.234567890123456789e19"),
+        ("default", "1.234567890123456789e19"),
+        ("e18", "12.34567890123456789e18"),
+        ("e20", "0.1234567890123456789e20"),
+        ("e0", "12345678901234567890e0"),
+        ("raw", "12345678901234567890"),
+        ("token", "12345678901234.56789"),
+    ] {
+        let args = ["weth", "supply", "--output", "auto", "--unit", unit];
+        let mut calls = vec![call(WETH, totalSupplyCall, amount)];
+        if unit == "token" {
+            calls.push(call(WETH, decimalsCall, 6));
+        }
+        assert_eq!(
+            stdout(evg(&args, "", HEAD, calls)),
+            format!("{expected}\n"),
+            "{unit}"
+        );
+    }
+}
+
+#[test]
+fn numeric_metadata_is_never_reinterpreted_as_an_amount() {
+    let text = pretty_weth(&["symbol"], vec![call(WETH, symbolCall, "0012300".into())]);
+    assert_eq!(text.lines().next(), Some("weth.symbol = 0012300"));
+    let text = pretty_weth(&["decimals"], vec![call(WETH, decimalsCall, 18)]);
+    assert_eq!(text.lines().next(), Some("weth.decimals = 18"));
 }
 
 #[test]
@@ -378,12 +475,9 @@ fn pretty_balance_expands_addresses_and_preserves_all_fractional_digits() {
         (&["0x1"], ONE),
         (&["1"], ONE),
     ] {
-        let calls = vec![
-            call(WETH, balanceOfCall(owner), amount),
-            call(WETH, decimalsCall, 18),
-        ];
+        let calls = vec![call(WETH, balanceOfCall(owner), amount)];
         let text = pretty_weth(query, calls);
-        let line = format!("weth.balanceOf {owner} = 1,088.924170800877388827");
+        let line = format!("weth.balanceOf {owner} = 1.088924170800877388827e21");
         assert_eq!(text.lines().next(), Some(line.as_str()), "{query:?}");
     }
 
@@ -402,12 +496,21 @@ fn erc1155_balance_uses_the_two_argument_selector_and_full_width_id() {
         &OWNER.to_string(),
         &U256::MAX.to_string(),
     ];
-    let method = ERC1155::balanceOfCall {
+    let method = || ERC1155::balanceOfCall {
         owner: OWNER,
         id: U256::MAX,
     };
-    let calls = vec![call(SPENDER, method, U256::ZERO)];
+    let calls = vec![call(SPENDER, method(), U256::ZERO)];
     assert_eq!(stdout(evg(&args, "", HEAD, calls)), "0\n");
+
+    // The ID is an identifier, while the returned balance is an item count.
+    let counts = || vec![call(SPENDER, method(), U256::from(12_300))];
+    let table = [&args[..], &["-o", "table"]].concat();
+    let text = stdout(evg(&table, "", HEAD, counts()));
+    let line = format!("{SPENDER}.balanceOf {OWNER} {} = 1.23e4", U256::MAX);
+    assert_eq!(text.lines().next(), Some(line.as_str()));
+    let tokens = [&args[..], &["--unit", "token"]].concat();
+    assert_eq!(stdout(evg(&tokens, "", HEAD, counts())), "12300\n");
 }
 
 #[test]
@@ -429,12 +532,9 @@ fn allowance_encodes_owner_before_spender() {
         owner: ONE,
         spender: Address::ZERO,
     };
-    let calls = vec![
-        call(WETH, method, U256::from(123)),
-        call(WETH, decimalsCall, 2),
-    ];
+    let calls = vec![call(WETH, method, U256::from(123))];
     let text = pretty_weth(&["allowance", "1", "zero"], calls);
-    let line = format!("weth.allowance {ONE} {} = 1.23", Address::ZERO);
+    let line = format!("weth.allowance {ONE} {} = 1.23e2", Address::ZERO);
     assert_eq!(text.lines().next(), Some(line.as_str()));
 }
 
@@ -475,10 +575,50 @@ fn owner_shorthand_formats_exact_units_and_does_not_invent_precision() {
     let amount = || call(WETH, balanceOfCall(OWNER), U256::from(1));
     let ok = vec![amount(), call(WETH, decimalsCall, 18)];
     assert_eq!(stdout(evg(&args, "", HEAD, ok)), "0.000000000000000001\n");
-    let bad = evg(&args, "", HEAD, vec![amount(), revert(WETH, decimalsCall)]);
-    assert_eq!(bad.status.code(), Some(1));
-    assert!(bad.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&bad.stderr).contains("decimals"));
+    for args in [&args[..], &["weth", &OWNER.to_string(), "--unit", "token"]] {
+        let bad = evg(args, "", HEAD, vec![amount(), revert(WETH, decimalsCall)]);
+        assert_eq!(bad.status.code(), Some(1));
+        assert!(bad.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&bad.stderr).contains("decimals"));
+    }
+}
+
+#[test]
+fn token_overview_marks_unavailable_precision_without_guessing_the_scale() {
+    // An older ERC-20 may implement the required calls but omit decimals().
+    let token = SPENDER;
+    let calls = vec![
+        call(token, nameCall, "Legacy".into()),
+        call(token, symbolCall, "OLD".into()),
+        revert(token, decimalsCall),
+        call(token, totalSupplyCall, U256::from(123_456)),
+        call(
+            token,
+            supportsInterfaceCall(supportsInterfaceCall::SELECTOR.into()),
+            false,
+        ),
+        call(token, balanceOfCall(token), U256::ZERO),
+        call(
+            token,
+            allowanceCall {
+                owner: token,
+                spender: token,
+            },
+            U256::ZERO,
+        ),
+    ];
+    let args = [
+        &token.to_string(),
+        "--basic",
+        "-o",
+        "table",
+        "--unit",
+        "token",
+    ];
+    let text = stdout(evg(&args, "", HEAD, calls));
+    assert_row(&text, "protocol", "ERC-20");
+    assert_row(&text, "decimals", "—");
+    assert_row(&text, "totalSupply", "—");
 }
 
 #[test]
@@ -498,21 +638,23 @@ fn owner_stream_continues_after_invalid_input_and_marks_the_error_line() {
 fn nft_metadata_uses_erc165_even_when_a_collection_reports_supply() {
     let token = SPENDER;
     let supports = |id: [u8; 4], yes| call(token, supportsInterfaceCall(id.into()), yes);
-    let calls = vec![
-        call(token, nameCall, "Collection".into()),
-        call(token, symbolCall, "ART".into()),
-        revert(token, decimalsCall),
-        call(token, totalSupplyCall, U256::from(200)),
-        supports(supportsInterfaceCall::SELECTOR, true),
-        supports([0xff; 4], false),
-        supports(hex!("80ac58cd"), true),
-        supports(hex!("d9b67a26"), false),
-    ];
-    let text = stdout(evg(&[&token.to_string(), "--pretty"], "", HEAD, calls));
+    let calls = || {
+        vec![
+            call(token, nameCall, "Collection".into()),
+            call(token, symbolCall, "ART".into()),
+            revert(token, decimalsCall),
+            call(token, totalSupplyCall, U256::from(200)),
+            supports(supportsInterfaceCall::SELECTOR, true),
+            supports([0xff; 4], false),
+            supports(hex!("80ac58cd"), true),
+            supports(hex!("d9b67a26"), false),
+        ]
+    };
+    let text = stdout(evg(&[&token.to_string(), "--pretty"], "", HEAD, calls()));
     assert_row(&text, "protocol", "ERC-721");
     assert_row(&text, "name", "Collection");
     assert_row(&text, "symbol", "ART");
-    assert_row(&text, "totalSupply", "200 (raw)");
+    assert_row(&text, "totalSupply", "2e2");
     for key in ["decimals", "balanceOf(self)", "paused", "cap", "owner"] {
         assert_row(&text, key, "—");
     }
@@ -523,22 +665,29 @@ fn nft_metadata_uses_erc165_even_when_a_collection_reports_supply() {
         .count();
     assert!(rules >= 3, "{text}");
     assert!(!text.contains('\x1b'));
+
+    let args = [&token.to_string(), "-o", "table", "--unit", "token"];
+    let counts = stdout(evg(&args, "", HEAD, calls()));
+    assert_row(&counts, "totalSupply", "200");
+    assert_row(&counts, "decimals", "—");
 }
 
 #[test]
-fn only_pretty_amounts_group_digits_and_accept_color_in_a_pipe() {
+fn only_tables_accept_color_and_even_token_amounts_are_copyable() {
     let supply = || call(WETH, totalSupplyCall, U256::from(1_234_567_891_234_u64));
     let scaled = || vec![supply(), call(WETH, decimalsCall, 6)];
     for mode in ["auto", "never", "always"] {
-        let args = ["weth", "supply", "--pretty", "--color", mode];
+        let args = [
+            "weth", "supply", "-o", "table", "--unit", "token", "--color", mode,
+        ];
         let text = stdout(evg(&args, "", HEAD, scaled()));
         assert!(text.contains('│'), "{text}");
-        assert!(text.contains("1,234,567.891234"), "{text}");
+        assert!(text.contains("1234567.891234"), "{text}");
         assert_eq!(text.contains("\x1b["), mode == "always", "{text:?}");
         if mode != "always" {
             assert_eq!(
                 text.lines().next(),
-                Some("weth.totalSupply = 1,234,567.891234")
+                Some("weth.totalSupply = 1234567.891234")
             );
         }
     }
@@ -551,13 +700,13 @@ fn only_pretty_amounts_group_digits_and_accept_color_in_a_pipe() {
             "1234567891234\n"
         );
     }
-    let units = ["weth", "supply", "--units", "--color", "always"];
+    let units = ["weth", "supply", "-u", "--color", "always"];
     assert_eq!(stdout(evg(&units, "", HEAD, scaled())), "1234567.891234\n");
 }
 
 #[cfg(target_os = "linux")]
 #[test]
-fn auto_color_respects_the_terminal_and_explicit_overrides() {
+fn terminal_defaults_to_scientific_amounts_and_respects_color_overrides() {
     // Only util-linux script supports these options. Other platforms still run
     // the pipe tests above, which need no external utility.
     if !Command::new("script")
@@ -569,6 +718,26 @@ fn auto_color_respects_the_terminal_and_explicit_overrides() {
     {
         return;
     }
+    // With neither --output nor --unit, a real terminal should print a table
+    // and read just the amount, even for a token with known precision.
+    let mut pty = Command::new("script");
+    pty.args([
+        "-qec",
+        r#"exec "$EVG" --no-config --no-cache --color never weth supply"#,
+        "/dev/null",
+    ])
+    .env_clear()
+    .env("SHELL", "/bin/sh")
+    .env("EVG", env!("CARGO_BIN_EXE_evg"));
+    let calls = vec![call(
+        WETH,
+        totalSupplyCall,
+        U256::from(1_000_000_000_000_000_000_u64),
+    )];
+    let text = stdout(run(&mut pty, "", HEAD, calls));
+    assert_eq!(text.lines().next(), Some("weth.totalSupply = 1e18"));
+    assert_row(&text, "block", "42");
+
     for (mode, term, no_color, expected) in [
         ("auto", "xterm-256color", false, true),
         ("auto", "xterm-256color", true, false),
