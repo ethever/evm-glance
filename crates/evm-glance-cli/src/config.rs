@@ -57,8 +57,8 @@ struct Display {
     unit: Option<AmountFormat>,
 }
 
-// Use the same grammar as --unit, including its exponent bounds. Leave an
-// omitted setting as None so automatic pipe output can keep raw integers.
+// An explicit "default" also formats amounts in pipes. Keep an omitted unit
+// as None so automatic pipe output can still print raw integers.
 fn display_unit<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<AmountFormat>, D::Error> {
     String::deserialize(de)?
         .parse()
@@ -258,13 +258,13 @@ mod tests {
     }
 
     #[test]
-    fn display_unit_distinguishes_unset_from_explicit_scientific() {
+    fn display_unit_distinguishes_unset_from_explicit_default() {
         assert_eq!(Config::default().unit, None);
         assert_eq!(Config::parse("").unwrap().unit, None);
         assert_eq!(Config::parse("[display]").unwrap().unit, None);
         for (unit, expected) in [
+            ("default", AmountFormat::Auto),
             ("e*", AmountFormat::Scientific),
-            ("default", AmountFormat::Scientific),
             ("e18", AmountFormat::Exponent(18)),
             ("token", AmountFormat::Token),
             ("raw", AmountFormat::Raw),

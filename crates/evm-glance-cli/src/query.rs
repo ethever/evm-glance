@@ -272,9 +272,9 @@ impl Query {
         };
         Ok(Answer::Scalar {
             raw,
-            // ERC-1155 balances count indivisible items, so token mode uses no
-            // decimal scaling. Do not apply numeric formatting to IDs or names.
-            decimals: matches!(self, Self::MultiBalance(..)).then_some(0),
+            // Only store precision actually returned by decimals(). The
+            // renderer handles whole-item ERC-1155 token units separately.
+            decimals: None,
         })
     }
 }

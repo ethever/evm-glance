@@ -242,23 +242,24 @@ fn weth_extended(supply: U256, cap: U256) -> Vec<Call> {
 
 #[test]
 fn pretty_overview_includes_extra_reads_unless_basic_is_requested() {
-    let one_weth = U256::from(1_000_000_000_000_000_000_u64);
-    let pretty = pretty_weth(&[], weth_extended(one_weth, U256::ZERO));
+    let supply = U256::from(100_000_000_000_000_000_000_u128);
+    let pretty = pretty_weth(&[], weth_extended(supply, U256::ZERO));
     assert_row(&pretty, "name", "Wrapped Ether");
     assert_row(&pretty, "symbol", "WETH");
     assert_row(&pretty, "chain", "ethereum (1)");
     assert_row(&pretty, "block", "42");
     assert_row(&pretty, "codeSize", "2 bytes");
     assert_row(&pretty, "decimals", "18");
-    assert_row(&pretty, "totalSupply", "1e18");
-    assert_row(&pretty, "balanceOf(self)", "1.234567e6");
+    assert_row(&pretty, "totalSupply", "100e18");
+    assert_row(&pretty, "balanceOf(self)", "0.000000000001234567e18");
     assert_row(&pretty, "paused", "false");
-    assert_row(&pretty, "cap", "0");
+    assert_row(&pretty, "cap", "0e18");
     assert!(pretty.contains(&OWNER.to_string()), "{pretty}");
     assert!(pretty.contains(&SPENDER.to_string()), "{pretty}");
-    let args = ["weth", "-p", "--basic"];
-    let basic = stdout(evg(&args, "", HEAD, weth_metadata(one_weth)));
+    let args = ["weth", "-p", "--basic", "--unit", "e*"];
+    let basic = stdout(evg(&args, "", HEAD, weth_metadata(supply)));
     assert_row(&basic, "name", "Wrapped Ether");
+    assert_row(&basic, "totalSupply", "1e20");
     assert!(!basic.contains("balanceOf(self)"));
     assert!(!basic.contains(&OWNER.to_string()));
 }
@@ -411,7 +412,8 @@ fn piped_balance_keeps_all_digits_and_json_canonicalizes_alias() {
     let out = evg(&["weth", "balanceOf", &owner], "", HEAD, balance());
     assert_eq!(stdout(out), format!("{}\n", U256::MAX));
 
-    let out = evg(&["weth", &owner, "-o", "value"], "", HEAD, balance());
+    let args = ["weth", &owner, "-o", "value", "--unit", "e*"];
+    let out = evg(&args, "", HEAD, balance());
     assert_eq!(
         stdout(out),
         "1.15792089237316195423570985008687907853269984665640564039457584007913129639935e77\n"
@@ -429,11 +431,28 @@ fn piped_balance_keeps_all_digits_and_json_canonicalizes_alias() {
 }
 
 #[test]
+fn value_uses_the_reported_decimals_and_falls_back_only_when_unavailable() {
+    let args = ["weth", "supply", "-b", "17", "-o", "value"];
+    // Pin both reads to the same historical block. Zero is a valid precision.
+    for (precision, expected) in [
+        (call(WETH, decimalsCall, 6), "12.345678e6\n"),
+        (call(WETH, decimalsCall, 0), "12345678e0\n"),
+        (revert(WETH, decimalsCall), "1.2345678e7\n"),
+    ] {
+        let calls = vec![
+            call(WETH, totalSupplyCall, U256::from(12_345_678)),
+            precision,
+        ];
+        assert_eq!(stdout(evg(&args, "", "0x11", calls)), expected);
+    }
+}
+
+#[test]
 fn explicit_units_format_piped_amounts_without_rounding_or_grouping() {
     let amount = U256::from(12_345_678_901_234_567_890_u64);
     for (unit, expected) in [
         ("e*", "1.234567890123456789e19"),
-        ("default", "1.234567890123456789e19"),
+        ("default", "12345678901234.56789e6"),
         ("e18", "12.34567890123456789e18"),
         ("e20", "0.1234567890123456789e20"),
         ("e0", "12345678901234567890e0"),
@@ -442,7 +461,7 @@ fn explicit_units_format_piped_amounts_without_rounding_or_grouping() {
     ] {
         let args = ["weth", "supply", "--output", "auto", "--unit", unit];
         let mut calls = vec![call(WETH, totalSupplyCall, amount)];
-        if unit == "token" {
+        if matches!(unit, "default" | "token") {
             calls.push(call(WETH, decimalsCall, 6));
         }
         assert_eq!(
@@ -475,9 +494,12 @@ fn pretty_balance_expands_addresses_and_preserves_all_fractional_digits() {
         (&["0x1"], ONE),
         (&["1"], ONE),
     ] {
-        let calls = vec![call(WETH, balanceOfCall(owner), amount)];
+        let calls = vec![
+            call(WETH, balanceOfCall(owner), amount),
+            call(WETH, decimalsCall, 18),
+        ];
         let text = pretty_weth(query, calls);
-        let line = format!("weth.balanceOf {owner} = 1.088924170800877388827e21");
+        let line = format!("weth.balanceOf {owner} = 1088.924170800877388827e18");
         assert_eq!(text.lines().next(), Some(line.as_str()), "{query:?}");
     }
 
@@ -532,9 +554,12 @@ fn allowance_encodes_owner_before_spender() {
         owner: ONE,
         spender: Address::ZERO,
     };
-    let calls = vec![call(WETH, method, U256::from(123))];
+    let calls = vec![
+        call(WETH, method, U256::from(123)),
+        call(WETH, decimalsCall, 6),
+    ];
     let text = pretty_weth(&["allowance", "1", "zero"], calls);
-    let line = format!("weth.allowance {ONE} {} = 1.23e2", Address::ZERO);
+    let line = format!("weth.allowance {ONE} {} = 0.000123e6", Address::ZERO);
     assert_eq!(text.lines().next(), Some(line.as_str()));
 }
 
@@ -706,7 +731,7 @@ fn only_tables_accept_color_and_even_token_amounts_are_copyable() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn terminal_defaults_to_scientific_amounts_and_respects_color_overrides() {
+fn terminal_defaults_to_the_token_exponent_and_respects_color_overrides() {
     // Only util-linux script supports these options. Other platforms still run
     // the pipe tests above, which need no external utility.
     if !Command::new("script")
@@ -718,8 +743,8 @@ fn terminal_defaults_to_scientific_amounts_and_respects_color_overrides() {
     {
         return;
     }
-    // With neither --output nor --unit, a real terminal should print a table
-    // and read just the amount, even for a token with known precision.
+    // With neither --output nor --unit, the terminal should use the token's
+    // exponent even when normalizing the amount would produce another one.
     let mut pty = Command::new("script");
     pty.args([
         "-qec",
@@ -729,13 +754,16 @@ fn terminal_defaults_to_scientific_amounts_and_respects_color_overrides() {
     .env_clear()
     .env("SHELL", "/bin/sh")
     .env("EVG", env!("CARGO_BIN_EXE_evg"));
-    let calls = vec![call(
-        WETH,
-        totalSupplyCall,
-        U256::from(1_000_000_000_000_000_000_u64),
-    )];
+    let calls = vec![
+        call(
+            WETH,
+            totalSupplyCall,
+            U256::from(12_345_000_000_000_000_000_u64),
+        ),
+        call(WETH, decimalsCall, 18),
+    ];
     let text = stdout(run(&mut pty, "", HEAD, calls));
-    assert_eq!(text.lines().next(), Some("weth.totalSupply = 1e18"));
+    assert_eq!(text.lines().next(), Some("weth.totalSupply = 12.345e18"));
     assert_row(&text, "block", "42");
 
     for (mode, term, no_color, expected) in [

@@ -4,16 +4,16 @@ English · [简体中文](README.zh-CN.md)
 
 `evg` reads EVM token contracts by address or symbol. Give it a token for an overview, add an account for its balance, or ask for a specific field. No wallet, ABI file or API key required.
 
-![WETH overview with total supply and the contract's balance in scientific notation](docs/terminal.png)
+![WETH overview with totalSupply and balanceOf(self) both shown at e18](docs/terminal.png)
 
 ```sh
-cargo install --locked --git https://github.com/ethever/evm-glance --tag v0.1.3 evm-glance-cli
+cargo install --locked --git https://github.com/ethever/evm-glance --tag v0.1.4 evm-glance-cli
 
-evg weth -b 26621583
-evg weth balanceOf 0 -b 26621031 -o value  # 1.088924170800877388827e21
+evg weth -b 26621992
+evg weth balanceOf 0 -b 26621993 -o value  # 1088.924170800877388827e18
 ```
 
-The overview includes `balanceOf(self)`, the WETH contract's own balance. The second query expands `0` to the zero address. Its balance is shown in base units, where **1 WETH = `1e18`**.
+WETH has 18 decimals, so the number before `e18` is the amount in WETH. At block `26621992`, the overview shows `2185290.854550696807822008e18` for `totalSupply` and `767.100783330521695752e18` for the contract's own `balanceOf(self)`. The second query checks the balance of the zero address (`0`) one block later.
 
 Without `-b`, a matching [cached result](#local-result-cache) can be **up to 12 hours old** by default. Run `evg weth --refresh` to query the current block and update the cache. Use `evg -h` for a quick reference, `evg --help` for grouped options and examples, or `evg --list` to browse [six networks](docs/tokens.md) offline.
 
@@ -69,26 +69,30 @@ The terminal keeps missing fields visible as `—`. JSON uses `null`. Actual val
 | `auto` (default) | Tables on screen. In a pipe or file, overviews use JSON and single fields use plain values. Piped amounts stay raw unless you set `--unit` or `[display].unit`. |
 | `table` | Force the terminal view, including labels, even in a pipe. |
 | `json` | One object per line with query context. Amounts are always exact decimal strings in base units. JSON ignores `--unit`. |
-| `value` | Print just one field per line. Amounts use the selected unit, defaulting to `e*` even in a pipe. |
+| `value` | Print one field per line. Amounts use the same unit as tables, even in a pipe. |
 
-The terminal default `e*` writes the **on-chain integer** as `m` × 10ⁿ with `1 ≤ m < 10` for nonzero amounts. It keeps every significant digit and displays zero as `0`. Quote `'e*'` in the shell to prevent filename expansion. `default` is an alias for `e*`.
+Tables and `-o value` use the contract's **`decimals()` as the exponent** by default. For example, 12 WETH prints as `12e18` and 12 USDC as `12e6`. Multiplying the number before `e` by 10 raised to that exponent recovers the exact on-chain integer. If `decimals()` is unavailable, `evg` falls back to `e*`.
 
-| `--unit` | Output for `1233293000000000000` | Meaning |
+| `--unit` | Output for 12 WETH | Meaning |
 | --- | --- | --- |
-| `'e*'` | `1.233293e18` | One digit before the decimal point |
-| `e18` | `1.233293e18` | Fixed exponent, from `e0` through `e255` |
-| `e20` | `0.01233293e20` | Same integer with a different exponent |
-| `token` | `1.233293` | Scale using the contract's `decimals()`, here 18 |
-| `raw` | `1233293000000000000` | Integer in base units |
+| `default` | `12e18` | Use the token's decimals as the exponent |
+| `'e*'` | `1.2e19` | Scientific notation with one digit before the decimal point |
+| `e18` | `12e18` | Fix the exponent for every token, from `e0` through `e255` |
+| `e20` | `0.12e20` | Same integer with a different exponent |
+| `token` | `12` | Token units without an exponent |
+| `raw` | `12000000000000000000` | Integer in base units |
 
-Amounts include balances, allowances, supply, caps and token counts. There are no thousands separators. Chain IDs, block heights, token IDs and `decimals` keep their plain form. In `token` mode, missing decimals cause an error for a single amount and a `—` in an overview. Identified NFT counts stay in whole units.
+Before v0.1.4, `default` was an alias for `e*`. To keep the previous display, use `--unit 'e*'` or set `unit = "e*"` under `[display]`. Quote `'e*'` in the shell to prevent filename expansion. Zero prints as `0e18` for WETH by default and `0` with `'e*'`.
+
+Amounts include balances, allowances, supply, caps and token counts. There are no thousands separators. Chain IDs, block heights, token IDs and `decimals` keep their plain form. In `token` mode, identified NFT counts stay in whole units. If a required `decimals()` value is missing, `token` returns an error for a single amount and shows `—` in an overview.
 
 ### Pipelines
 
 ```sh
-evg usdc balanceOf 0xdead -b 26621010 -o value --unit raw    # 57662888391
-evg usdc balanceOf 0xdead -b 26621010 -o value --unit token  # 57662.888391
-evg usdc balanceOf 0xdead -b 26621010 --unit 'e*' | cat      # 5.7662888391e10
+evg usdc balanceOf 0xdead -b 26621993 -o value               # 57662.888391e6
+evg usdc balanceOf 0xdead -b 26621993 -o value --unit raw    # 57662888391
+evg usdc balanceOf 0xdead -b 26621993 -o value --unit token  # 57662.888391
+evg usdc balanceOf 0xdead -b 26621993 --unit 'e*' | cat      # 5.7662888391e10
 evg weth | jq -r .total_supply
 printf 'weth\nwbnb\n' | evg - symbol
 evg --list -c ethereum | cut -f4 | evg - symbol
@@ -127,7 +131,7 @@ Save [config.example.toml](config.example.toml) as `~/.config/evg/config.toml` o
 strategy = "fallback"
 
 # [display]
-# unit = "e*"
+# unit = "default"
 
 [cache]
 enabled = true
@@ -143,7 +147,7 @@ strategy = "race"
 rpc = "http://127.0.0.1:9545"
 ```
 
-Uncomment both `[display]` lines to set a persistent unit. **This also formats single amounts in pipes**, even with `unit = "e*"`. Leave the lines commented for raw amounts in automatic pipelines. `--unit` overrides the file.
+Uncomment both `[display]` lines to set a persistent unit. **Any explicit unit, including `"default"`, also formats single amounts in pipes.** Leave the lines commented for raw integers in automatic pipelines. `--unit` takes priority over the file. Use `--unit default` to restore the built-in format for one run.
 
 Set a top-level `chain = "bsc"` or `chain = 56` to pin a network. Use `--config FILE` or `EVG_CONFIG` for another path and `--no-config` to skip the file.
 
@@ -162,24 +166,26 @@ Starting in v0.1.3, the default **12 hours** applies to the query itself when yo
 On a hit, tables show the stored block and a `cache` row such as `hit · 12s old`. JSON adds `"cache":{"hit":true,"age_secs":12}` only on hits. Plain values still contain only the requested field.
 
 ```sh
-evg weth balanceOf 0 --refresh       # Skip cache reads and save a fresh result
-evg weth zero -o json                # Reuse the same balance without contacting a node
-evg weth balanceOf 0 --no-cache      # Skip both reads and writes
-evg weth balanceOf 0 -b 26621031     # Separate entry for this height
+evg weth balanceOf 0 -o json --refresh  # Save a fresh result
+evg weth zero -o json                   # Reuse the balance without a node call
+evg weth balanceOf 0 --no-cache         # Skip both reads and writes
+evg weth balanceOf 0 -b 26621993        # Separate entry for this height
 evg cache info -o json
-evg cache clear                      # Remove all cached results
+evg cache clear                         # Remove all cached results
 ```
 
 With one custom node and no pinned chain, a hit reports the chain ID and block from the earlier read. If the endpoint switches networks or the chain reorganizes, use `--refresh` to check again. A failed refresh returns an error and leaves the previous entry intact.
 
-Cache entries distinguish the CLI version, ordered endpoints, strategy, chain selection, block request (`latest` or a height), token, normalized query and read options. The first two commands share a read with default settings because `0` and `zero` resolve to the same address.
+Cache entries distinguish the CLI version, ordered endpoints, strategy, chain selection, block request (`latest` or a height), token, normalized query and read options. The first two commands share a read because `0` and `zero` resolve to the same address and both use JSON.
+
+For single-field `balanceOf OWNER`, `allowance` and `totalSupply` queries, `default` and `token` read `decimals()` at the same block as the amount and share a cache entry. JSON, raw integers, `e*` and fixed exponents skip this metadata and share a separate entry.
 
 Only complete, successful reads are stored. The lifetime starts at insertion and hits do not extend it. In `[cache]`, set `ttl_secs` to a positive number of seconds or `enabled = false` to disable caching. The least recently used results are evicted at 1,024 entries or 8 MiB by default. Set `max_entries` above zero and `max_bytes` to at least 16,384. Files under `$XDG_CACHE_HOME/evg/` (normally `~/.cache/evg/`) may contain account addresses. RPC URLs are never stored in plain text.
 
 ## Embed the Rust library
 
 ```sh
-cargo add --git https://github.com/ethever/evm-glance --tag v0.1.3 evm-glance
+cargo add --git https://github.com/ethever/evm-glance --tag v0.1.4 evm-glance
 cargo add tokio --features macros,rt-multi-thread
 ```
 

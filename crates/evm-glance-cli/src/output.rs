@@ -178,12 +178,14 @@ impl Summary {
         // zero amount, false flag or zero address. Escape contract strings
         // before adding our own terminal styles.
         let missing = || p.paint("—", AnsiColor::BrightBlack, false);
-        // ERC-721/1155 quantities count indivisible items. An ERC-20 with
-        // unknown decimals cannot be converted to token units; make the
-        // missing conversion explicit instead of silently mixing units.
-        let decimals = match info.protocol {
-            Protocol::Erc721 | Protocol::Erc1155 => Some(0),
-            _ => info.decimals,
+        // NFT token units count indivisible items. Automatic units use only
+        // observed decimals; absent metadata falls back to scientific notation.
+        let decimals = if unit == AmountFormat::Token
+            && matches!(info.protocol, Protocol::Erc721 | Protocol::Erc1155)
+        {
+            Some(0)
+        } else {
+            info.decimals
         };
         let amount = |v| unit.format(v, decimals).ok();
         let optional_amount =
@@ -338,7 +340,16 @@ impl Record {
             (Answer::Scalar { raw, decimals }, Format::Value | Format::Pretty) => {
                 let value = if self.query.is_quantity() {
                     let amount = raw.parse::<U256>().map_err(|_| "invalid cached amount")?;
-                    unit.format(amount, *decimals).map_err(
+                    // ERC-1155 token units are whole items. Do not mistake
+                    // that convention for a returned decimals() value.
+                    let decimals = if unit == AmountFormat::Token
+                        && matches!(self.query, Query::MultiBalance(..))
+                    {
+                        Some(0)
+                    } else {
+                        *decimals
+                    };
+                    unit.format(amount, decimals).map_err(
                         |_| "decimals() is unavailable; use --unit 'e*', --unit e18, or --unit raw",
                     )?
                 } else {

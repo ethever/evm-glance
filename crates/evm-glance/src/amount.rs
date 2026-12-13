@@ -4,13 +4,16 @@ use std::{fmt, str::FromStr};
 
 use crate::U256;
 
-/// How to display an on-chain integer. Only [AmountFormat::Token] uses
-/// the contract's decimal precision.
+/// How to display an on-chain integer. [AmountFormat::Auto] and
+/// [AmountFormat::Token] use the contract's decimal precision.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum AmountFormat {
+    /// `default` fixes the exponent to `decimals()` when available,
+    /// falling back to [AmountFormat::Scientific] otherwise.
+    #[default]
+    Auto,
     /// `e*` normalizes nonzero amounts to one digit before the decimal
     /// point, retaining every significant digit. Zero displays as `0`.
-    #[default]
     Scientific,
     /// `eN` fixes the exponent to N. The coefficient may be less than 1
     /// or at least 10, so that coefficient × 10^N always equals the input.
@@ -24,7 +27,7 @@ pub enum AmountFormat {
 /// An invalid format selector or unavailable token precision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum AmountFormatError {
-    #[error("expected e*, e0 through e255, token, or raw")]
+    #[error("expected default, e*, e0 through e255, token, or raw")]
     InvalidFormat,
     #[error("token decimals unavailable, use e*, a fixed exponent, or raw")]
     MissingDecimals,
@@ -35,7 +38,8 @@ impl FromStr for AmountFormat {
 
     fn from_str(input: &str) -> Result<Self, Self::Err> {
         match input {
-            "e*" | "default" => Ok(Self::Scientific),
+            "default" => Ok(Self::Auto),
+            "e*" => Ok(Self::Scientific),
             "token" => Ok(Self::Token),
             "raw" => Ok(Self::Raw),
             _ => input
@@ -52,6 +56,7 @@ impl FromStr for AmountFormat {
 impl fmt::Display for AmountFormat {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Auto => f.write_str("default"),
             Self::Scientific => f.write_str("e*"),
             Self::Exponent(n) => write!(f, "e{n}"),
             Self::Token => f.write_str("token"),
@@ -61,12 +66,15 @@ impl fmt::Display for AmountFormat {
 }
 
 impl AmountFormat {
-    /// Render an amount exactly. Scientific and fixed exponents refer to
-    /// the raw integer, so one token with 18 decimals displays as `1e18`
-    /// by default. Token mode returns [AmountFormatError::MissingDecimals]
-    /// if the precision is unknown.
+    /// Render an amount exactly. For example, `12500000` displays as
+    /// `12.5e6` by default with six decimals and as `1.25e7` if the
+    /// precision is unknown. Explicit `e*` and `eN` ignore token precision.
+    /// Token mode returns [AmountFormatError::MissingDecimals] if it is unknown.
     pub fn format(self, amount: U256, decimals: Option<u8>) -> Result<String, AmountFormatError> {
         match self {
+            Self::Auto => decimals
+                .map_or(Self::Scientific, Self::Exponent)
+                .format(amount, decimals),
             Self::Scientific if !amount.is_zero() => {
                 let digits = amount.to_string();
                 // Count digits before removing trailing zeros, so 1000 is 1e3.
@@ -109,20 +117,36 @@ mod tests {
 
     #[test]
     fn selectors_parse_and_display_canonically() {
-        assert_eq!(AmountFormat::default(), Scientific);
-        assert_eq!("default".parse(), Ok(Scientific));
+        assert_eq!(AmountFormat::default(), Auto);
+        assert_eq!("default".parse(), Ok(Auto));
+        assert_eq!("e*".parse(), Ok(Scientific));
         assert_eq!("e06".parse(), Ok(Exponent(6)));
-        for selector in ["e*", "e0", "e6", "e18", "e255", "token", "raw"] {
+        for selector in ["default", "e*", "e0", "e6", "e18", "e255", "token", "raw"] {
             let parsed: AmountFormat = selector.parse().unwrap();
             assert_eq!(parsed.to_string(), selector);
         }
-        for invalid in ["", "e", "e-1", "e+1", "e1.0", "e256", "1e18", "e**", "wei"] {
+        for invalid in [
+            "", "e", "e-1", "e+1", "e1.0", "e256", "1e18", "e**", "wei", "auto",
+        ] {
             assert_eq!(
                 invalid.parse::<AmountFormat>(),
                 Err(AmountFormatError::InvalidFormat),
                 "{invalid:?}"
             );
         }
+    }
+
+    #[test]
+    fn default_uses_token_precision_unless_overridden() {
+        let amount = U256::from(1_088_924_000_000_000_000_000u128);
+        let decimals = Some(18);
+        assert_eq!(Auto.format(amount, decimals).unwrap(), "1088.924e18");
+        assert_eq!(Auto.format(amount, None).unwrap(), "1.088924e21");
+        assert_eq!(Scientific.format(amount, decimals).unwrap(), "1.088924e21");
+        assert_eq!(Exponent(15).format(amount, decimals).unwrap(), "1088924e15");
+        assert_eq!(Auto.format(U256::ZERO, decimals).unwrap(), "0e18");
+        assert_eq!(Auto.format(U256::ZERO, None).unwrap(), "0");
+        assert_eq!(Auto.format(U256::from(120), Some(0)).unwrap(), "120e0");
     }
 
     #[test]
@@ -178,8 +202,10 @@ mod tests {
     #[test]
     fn all_exponents_preserve_the_original_integer() {
         for amount in [U256::ZERO, U256::from(1), U256::from(10100), U256::MAX] {
-            for mode in std::iter::once(Scientific).chain((0..=255).map(Exponent)) {
+            for decimals in std::iter::once(None).chain((0..=255).map(Some)) {
+                let mode = decimals.map_or(Scientific, Exponent);
                 let text = mode.format(amount, None).unwrap();
+                assert_eq!(Auto.format(amount, decimals).unwrap(), text);
                 let (coefficient, exponent) = text.split_once('e').unwrap_or((&text, "0"));
                 let (whole, fraction) = coefficient.split_once('.').unwrap_or((coefficient, ""));
                 // Restore omitted fractional zeros without constructing 10^exponent.

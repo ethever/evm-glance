@@ -108,7 +108,14 @@ impl Fixture {
                 "eth_blockNumber" => json!({"result":format!("0x{:x}", self.head)}),
                 "eth_call" => {
                     assert_eq!(rpc["params"][1], format!("0x{:x}", self.head));
-                    match self.balance {
+                    let tx = &rpc["params"][0];
+                    let data = tx.get("input").or_else(|| tx.get("data")).unwrap();
+                    let reply = match data.as_str().unwrap() {
+                        "0x313ce567" => Some(2),                          // decimals()
+                        s if s.starts_with("0x70a08231") => self.balance, // balanceOf(address)
+                        _ => panic!("unexpected contract call: {rpc}"),
+                    };
+                    match reply {
                         Some(n) => json!({"result":format!("0x{n:064x}")}),
                         None => json!({"error":{"code":3, "message":"execution reverted"}}),
                     }
@@ -148,15 +155,35 @@ fn latest_hits_skip_rpc_across_formats_and_aliases() {
     assert_eq!(rows, "9\n9\n7\n7\n");
     assert_eq!(f.cache("info")["entries"], 2);
 
-    // Only token units need decimals(). Changing the output layout can reuse
-    // that result, while a scientific table can use the original raw answer.
-    f.balance = Some(2);
-    let scaled = &["eth_chainId", "eth_blockNumber", "eth_call", "eth_call"];
-    assert_eq!(f.run(&["weth", "1", "--units"], "", scaled), "0.02\n");
-    let token_table = ["weth", "1", "-o", "table", "--unit", "token"];
-    assert!(f.run(&token_table, "", HIT).contains("0.02"));
-    let pretty = f.run(&["weth", "1", "--pretty", "--color", "always"], "", HIT);
+    // A scientific table can reuse the original raw answer.
+    let args = ["weth", "1", "--pretty", "--unit", "e*", "--color", "always"];
+    let pretty = f.run(&args, "", HIT);
     assert!(pretty.contains("9e0") && pretty.contains("\x1b["));
+}
+
+#[test]
+fn default_and_token_units_share_cached_precision_even_offline() {
+    let mut f = Fixture::new();
+    // The unformatted snapshot has no precision and cannot satisfy Auto.
+    assert_eq!(f.run(&["weth", "1"], "", MISS), "7\n");
+    f.balance = Some(1234);
+    let args = ["weth", "1", "-o", "value"];
+    let scaled = &["eth_chainId", "eth_blockNumber", "eth_call", "eth_call"];
+    assert_eq!(f.run(&args, "", scaled), "12.34e2\n");
+    assert!(
+        f.run(&["weth", "1", "--pretty"], "", HIT)
+            .contains("12.34e2")
+    );
+    assert_eq!(f.run(&["weth", "1", "--units"], "", HIT), "12.34\n");
+
+    // An explicit preference also selects formatted output in a pipe.
+    f.configure("[display]\nunit = 'default'");
+    let mut cmd = f.command();
+    drop(f.server);
+    let out = cmd.args(["weth", "1"]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    assert_eq!(out.stdout, b"12.34e2\n");
 }
 
 #[test]
@@ -197,7 +224,7 @@ fn latest_expires_after_twelve_hours_even_when_read_again() {
     assert_eq!(cached["block"], 42);
     assert_eq!(cached["value"], "7");
     assert!(cached["cache"]["age_secs"].as_u64().unwrap() >= 42_000);
-    let table = f.run(&["weth", "1", "-o", "table"], "", HIT);
+    let table = f.run(&["weth", "1", "-o", "table", "--unit", "e*"], "", HIT);
     for (key, value) in [("block", "42"), ("cache", "hit · 11h 40m old")] {
         assert!(
             table

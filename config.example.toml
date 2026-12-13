@@ -3,14 +3,15 @@
 # chain = "ethereum"
 strategy = "fallback"
 
-# Optional amount format. Leave both lines commented for scientific notation
-# on screen and raw integer amounts in automatic single-field pipelines.
-# Setting a unit here also formats piped amounts. --unit overrides this file.
-# "e*" normalizes the raw integer (1 WETH = 1e18), "e0" to "e255" fix the
-# exponent, "token" uses decimals(), and "raw" retains the integer.
-# JSON always uses raw decimal strings.
+# Tables and -o value use decimals() as the exponent (12 WETH = 12e18).
+# "default" falls back to "e*" if decimals() is unavailable.
+# "e*" uses scientific notation (12 WETH = 1.2e19). "e0" to "e255" fix the
+# exponent, "token" shows token units, and "raw" prints the base-unit integer.
+# Leave both lines commented for raw integers in automatic single-field pipes.
+# Setting any unit, even "default", also formats piped amounts.
+# --unit overrides this file. JSON always uses raw decimal strings.
 # [display]
-# unit = "e*"
+# unit = "default"
 
 # Without -b, a hit reuses the saved block for up to 12 hours by default.
 # Hits skip all RPC calls, including checks of the block number and chain ID.

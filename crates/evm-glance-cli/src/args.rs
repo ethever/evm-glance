@@ -12,7 +12,7 @@ use crate::{
 const EXAMPLES: &str = "Examples:
   evg weth                                     Token overview
   evg weth balanceOf 0                         Zero address balance
-  evg weth --unit e18                          Fix the exponent at 18
+  evg weth --unit 'e*'                         Scientific notation
   evg weth balanceOf 0 -o value --unit token    Balance in WETH
   evg weth -o json                             Overview as JSON";
 
@@ -162,22 +162,23 @@ pub(crate) struct Cli {
   table  Show a table with query context, even in a pipe.
   json   One object per result. Amounts are raw decimal strings.
          JSON ignores --unit.
-  value  Print a single field using the selected unit for amounts."
+  value  Print one field. Format amounts even in a pipe."
     )]
     pub(crate) output: Option<Output>,
 
-    /// 'e*' auto exponent, eN fixed, token scaled, raw integer
+    /// Use decimals() by default, or 'e*', eN, token, raw
     #[arg(
         long,
         help_heading = "Output",
         value_name = "UNIT",
         conflicts_with_all = ["raw", "units"],
-        long_help = "Format amounts exactly, without rounding. Overrides [display].unit.
-  'e*'   Scientific notation by default (1 WETH = 1e18).
-  eN     Fixed exponent from e0 to e255 (12 WETH = 12e18 at e18).
-  token  Scale by the contract's decimals() (1 WETH = 1).
-  raw    Print the base-unit integer (1 WETH = 1000000000000000000).
-Use --unit default as an alias for --unit 'e*'."
+        long_help = "Use --unit default to override [display].unit for this run.
+  default  Use decimals() as the exponent (12 WETH = 12e18).
+           Fall back to 'e*' if decimals() is unavailable.
+  'e*'     Use scientific notation (12 WETH = 1.2e19).
+  eN       Fix the exponent from e0 to e255.
+  token    Show token units without an exponent (12 WETH = 12).
+  raw      Base-unit integer (12 WETH = 12000000000000000000)."
     )]
     pub(crate) unit: Option<AmountFormat>,
 

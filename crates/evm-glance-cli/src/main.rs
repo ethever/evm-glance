@@ -113,7 +113,7 @@ impl Session<'_> {
             extended: query == Query::Info
                 && (self.cli.extended || (format == Format::Pretty && !self.cli.basic)),
             scale: query.is_amount()
-                && unit == AmountFormat::Token
+                && matches!(unit, AmountFormat::Auto | AmountFormat::Token)
                 && matches!(format, Format::Pretty | Format::Value),
             account: self.cli.account,
             spender: self.cli.spender,
@@ -190,7 +190,8 @@ impl Session<'_> {
             .render(format, self.cli.color, unit)
             .map_err(Error::Unavailable)?;
         // Cache data, not terminal text. Changing exponents or colors reuses
-        // the same answer. Only token-unit reads need extra decimals metadata.
+        // the same answer. Automatic and token units also retain decimals so
+        // a cache hit can choose its exponent without contacting a node.
         if record.answer.complete()
             && let (Some(cache), Some(key)) = (&mut self.cache, key)
             && let Ok(bytes) = serde_json::to_vec(&StoredAnswer {
