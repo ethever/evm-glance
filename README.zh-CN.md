@@ -2,22 +2,94 @@
 
 [English](README.md) · 简体中文
 
-用命令行工具（CLI）`evg` 或 Rust 库 `evm-glance` 只读查询以太坊虚拟机（EVM）兼容链上的代币。输入合约地址或内置简称可查看概览，追加账户地址可查余额。无需钱包、合约 ABI 文件或 API 密钥。
+用命令行工具（CLI）`evg` 或 Rust 库 `evm-glance` 只读查询以太坊虚拟机（EVM）兼容链上的代币、Uniswap V2 交易对（pair）和 V3 流动性池（pool）。可查看概览，也可单独调用读取函数（getter）。无需钱包、合约 ABI 文件或 API 密钥。
 
 ![WETH 概览中的总供应量和合约自身余额均以 e18 显示](docs/terminal.png)
 
 ```sh
-cargo install --locked --git https://github.com/ethever/evm-glance --tag v0.1.4 evm-glance-cli
+cargo install --locked --git https://github.com/ethever/evm-glance --tag v0.2.0 evm-glance-cli
 
 evg weth -b 26621992
 evg weth balanceOf 0 -b 26621993 -o value  # 1088.924170800877388827e18
+evg templates uniswap-v3                   # 离线查看支持的查询
+evg uniswap-v3 0x8ad599c3A0ff1De082011EFDDc58f1908eb6e6D8 slot0
 ```
 
 WETH 有 18 位小数，`e18` 前面的数字就是 WETH 的数量。在区块 `26621992`，总供应量 `totalSupply` 为 `2185290.854550696807822008e18`，合约自身余额 `balanceOf(self)` 为 `767.100783330521695752e18`。第二条命令查询零地址（`0`）在下一个区块的余额。
 
 省略 `-b` 时，默认可能复用近 **12 小时**内的[缓存结果](#本地结果缓存)。运行 `evg weth --refresh` 可读取当前区块并更新缓存。用 `evg -h` 查看常用参数，`evg --help` 查看分组说明和示例，`evg --list` 离线查看[六条链上的内置简称](docs/tokens.md)。
 
-## 查询单个字段
+## 内置查询模板
+
+`evg [TEMPLATE] TARGET [GETTER [ARGS...]]` 省略读取函数时返回概览。代币可用完整合约地址或内置简称，查询 Uniswap 时传入交易对或流动性池的合约地址。
+
+```sh
+evg templates                  # 列出五个可显式指定的模板
+evg templates uniswap-v2       # 查看函数名及参数
+evg templates uniswap-v3 -o json
+evg erc20 usdc balanceOf 0
+```
+
+`evg templates` 系列命令均可离线使用。省略模板时默认使用 `auto`，例如 `evg weth` 和 `evg auto weth` 都会自动推断代币标准。显式指定模板会跳过协议识别，并限制可用的查询。模板无法验证合约是否来自官方部署或符合对应标准。
+
+| 模板 | 合约地址或简称之后的参数示例 |
+| --- | --- |
+| `erc20` | `allowance OWNER SPENDER` |
+| `erc721` | `ownerOf ID`、`tokenURI ID` |
+| `erc1155` | `balanceOf OWNER ID`、`uri ID` |
+| `uniswap-v2` 或 `v2` | `getReserves`、`reserve0`、`balanceOf OWNER` |
+| `uniswap-v3` 或 `v3` | `slot0`、`tick`、`liquidity`、`ticks -60` |
+
+两种池的概览表格都用 `token0`、`token1` 显示底层代币的合约地址，用 `token0.balanceOf(pool)`、`token1.balanceOf(pool)` 显示池子实际持有的余额。在 JSON 中，第一种代币对应 `.token0.address` 和 `.token0.balance`，第二种对应 `.token1.address` 和 `.token1.balance`。
+
+### Uniswap V2 交易对
+
+```sh
+pair=0xB4e16d0168e52d35CaCD2c6185b44281Ec28C9Dc
+evg -c 1 uniswap-v2 "$pair" -b 26622337
+evg -c 1 uniswap-v2 "$pair" getReserves -b 26622337
+evg -c 1 uniswap-v2 "$pair" reserve0 -b 26622337 -o value  # 7893961.759912e6
+evg -c 1 uniswap-v2 "$pair" balanceOf 0 -o value
+```
+
+![以太坊区块 26622337 的 USDC/WETH V2 交易对储备和 LP 代币供应量](docs/uniswap-v2.png)
+
+以太坊主网上这个 USDC/WETH 交易对的 [`getReserves`](https://github.com/Uniswap/v2-core/blob/master/contracts/interfaces/IUniswapV2Pair.sol) 返回 `reserve0`（USDC，6 位小数）、`reserve1`（WETH，18 位小数）和上次更新储备的时间戳 `blockTimestampLast`。三项都能单独查询。
+
+在区块 `26622337`，两项储备（reserves）在 JSON 中分别为 `"7893961759912"` 和 `"5320302420281181001456"`，对应表格中的 `7893961.759912e6` 和 `5320.302420281181001456e18`。合约记录的储备可能与实际余额不同。交易对本身发行流动性提供者（liquidity provider，LP）代币，因此 `balanceOf` 和 `totalSupply` 使用 LP 代币自己的小数位数。
+
+### Uniswap V3 流动性池
+
+```sh
+pool=0x8ad599c3A0ff1De082011EFDDc58f1908eb6e6D8
+evg -c 1 uniswap-v3 "$pool" -b 26622337
+evg -c 1 uniswap-v3 "$pool" slot0 -b 26622337 -o json | jq '.value.tick'  # 203299
+evg -c 1 uniswap-v3 "$pool" tick -o value
+evg -c 1 uniswap-v3 "$pool" liquidity
+evg -c 1 uniswap-v3 "$pool" ticks -60
+```
+
+![以太坊区块 26622337 的 USDC/WETH V3 池，tick 为 203299，fee 为 3000](docs/uniswap-v3.png)
+
+以太坊主网上这个 USDC/WETH 池的[费率](https://github.com/Uniswap/v3-core/blob/main/contracts/interfaces/pool/IUniswapV3PoolImmutables.sol) `fee` 为 `3000`，按百万分之一计，即 0.3%。`tick` 从 `slot0` 读取当前价格刻度（tick），`ticks -60` 则查询指定刻度的[状态](https://github.com/Uniswap/v3-core/blob/main/contracts/interfaces/pool/IUniswapV3PoolState.sol)。`positions KEY` 接受池内 32 字节的仓位键（position key），格式为 `0x` 后跟 64 个十六进制字符。仓位管理器的非同质化代币（NFT）编号不能直接用作此参数。
+
+定点数（fixed-point number）`sqrtPriceX96`（Q64.96）、当前区间的流动性 `liquidity` 和手续费增长累计值保留原始整数。`protocolFees` 和 `tokensOwed0`、`tokensOwed1` 按各自代币的小数位数显示。
+
+JSON 中的大整数和金额使用十进制字符串。单独查询元组（tuple）时，成员放在 `.value` 下。概览中则按函数名嵌套，例如 `.slot0.tick`。可选字段缺失时，表格显示 `—`，JSON 输出 `null`。
+
+## 命令行补全
+
+确保 `evg` 位于 `PATH` 中。运行适合当前 Shell 的命令，并将其加入启动文件，升级后即可自动使用新版补全。若 Zsh 尚未初始化补全，先运行 `autoload -Uz compinit && compinit`。
+
+- **Bash** — `source <(evg completions bash)`
+- **Zsh** — `source <(evg completions zsh)`
+- **fish** — `evg completions fish | source`
+- **PowerShell** — `evg completions powershell | Out-String | Invoke-Expression`
+- **Elvish** — `eval (evg completions elvish | slurp)`
+
+输入 `evg erc20 usdc bal` 后按 Tab。当前安装的 `evg` 会根据上下文动态提供模板、内置简称、读取函数和选项。注册和补全均离线完成，不发起远程过程调用（RPC）。
+
+## 查询单个代币字段
 
 | `evg TOKEN` 后的参数 | 查询结果 |
 | --- | --- |
@@ -43,7 +115,7 @@ WETH 有 18 位小数，`e18` 前面的数字就是 WETH 的数量。在区块 `
 
 例如，`evg weth 0` 等价于 `evg weth balanceOf 0`。代币参数 `TOKEN` 仍须填写完整合约地址或内置简称。
 
-## 查看概览
+## 查看代币概览
 
 ```sh
 evg usdc --basic
@@ -66,10 +138,10 @@ evg usdc -o json --extended | jq '{code_size, self_balance, implementation, inco
 
 | `--output` | 结果 |
 | --- | --- |
-| `auto`（默认） | 终端使用表格。管道（pipe）或文件中，概览输出 JSON，单个字段只输出值。未设置 `--unit` 或 `[display].unit` 时，管道中的单个金额保留原始整数。 |
+| `auto`（默认） | 终端使用表格。管道（pipe）或文件中，概览和元组查询输出 JSON，单个字段只输出值。未设置 `--unit` 或 `[display].unit` 时，管道中的单个金额保留原始整数。 |
 | `table` | 强制使用带字段名的终端视图，管道中也生效。 |
 | `json` | 每行一个对象，包含查询上下文。金额始终以最小单位的十进制字符串输出，忽略 `--unit`。 |
-| `value` | 每行只输出一个字段的值。金额与表格使用相同的单位，管道中也一样。 |
+| `value` | 每行输出一个标量（scalar），例如 `reserve0` 或 `tick`。金额与表格使用相同的单位，管道中也一样。 |
 
 表格和 `-o value` 默认使用合约返回的 **`decimals()` 作为指数（exponent）**。例如，12 WETH 显示为 `12e18`，12 USDC 显示为 `12e6`。将 `e` 前面的数字乘以 10 的相应次方，即可精确还原链上原始整数。若合约未提供 `decimals()`，则回退到 `e*`。
 
@@ -162,7 +234,9 @@ evg cache clear                         # 清空本地查询缓存
 
 使用单个自定义节点且未指定链时，命中缓存所显示的链 ID 和区块高度来自上次实际查询。如果节点切换了网络或发生链重组，可用 `--refresh` 重新确认。刷新失败会返回错误，并保留原缓存条目。
 
-缓存按 CLI 版本、节点列表及顺序、策略、链选择、区块请求（`latest` 或指定高度）、代币、规范化后的查询和读取选项区分。上例中 `0` 和 `zero` 指向同一地址，且前两条命令都用 JSON，因此可以复用结果。
+缓存按 CLI 版本、节点列表及顺序、策略、链选择、区块请求（`latest` 或指定高度）、模板、目标合约、规范化后的查询和读取选项区分。上例中 `0` 和 `zero` 指向同一地址，且前两条命令都用 JSON，因此可以复用结果。
+
+不同模板的缓存互相独立。V2 和 V3 完整概览都包含两种底层代币的元数据，表格与 JSON 可以复用同一条概览缓存。即使使用 `race` 或 `fallback`，一份概览的全部字段也由同一节点在同一区块高度读取。
 
 单独查询 `balanceOf OWNER`、`allowance` 或 `totalSupply` 时，`default` 和 `token` 都会在同一区块读取金额和 `decimals()`，两种格式共用一条缓存。JSON、原始整数、`e*` 和固定指数会跳过这次元数据读取，共用另一条缓存。
 
@@ -171,12 +245,12 @@ evg cache clear                         # 清空本地查询缓存
 ## 在 Rust 中使用
 
 ```sh
-cargo add --git https://github.com/ethever/evm-glance --tag v0.1.4 evm-glance
+cargo add --git https://github.com/ethever/evm-glance --tag v0.2.0 evm-glance
 cargo add tokio --features macros,rt-multi-thread
 ```
 
 ```rust
-use evm_glance::{Pool, Strategy, chain, resolve};
+use evm_glance::{Pool, Strategy, chain, resolve, uniswap::V3Pool};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -187,11 +261,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let weth = resolve(at.chain_id, "weth")?;
     let view = at.run(|rpc, block| rpc.overview(weth, block)).await?;
     println!("{weth} @ {} {view:?}", at.block);
+
+    let pair = resolve(at.chain_id, "0xB4e16d0168e52d35CaCD2c6185b44281Ec28C9Dc")?;
+    let v2 = at.run(|rpc, block| rpc.uniswap_v2(pair, block)).await?;
+    println!("reserve0 {}", v2.reserve0);
+
+    let pool_addr = resolve(at.chain_id, "0x8ad599c3A0ff1De082011EFDDc58f1908eb6e6D8")?;
+    // 查询完整 V3 概览时可用 at.run(|rpc, block| rpc.uniswap_v3(pool_addr, block)).await?
+    let slot = at.run(|rpc, block| rpc.call(pool_addr, V3Pool::slot0Call {}, block)).await?;
+    println!("tick {}  sqrtPriceX96 {}", slot.tick, slot.sqrtPriceX96);
     Ok(())
 }
 ```
 
-`Reader::overview` 读取扩展概览，`Reader::info` 只读取基础信息。单节点可直接使用 `Reader::new(url)?`，多节点 `Pool` 需要明确指定链 ID。`run` 中的闭包可能重试或并发执行，请避免副作用。
+`Reader::info` 和 `Reader::overview` 自动识别代币标准。`info_as` 和 `overview_as` 通过第三个参数 `Protocol` 指定标准。`Reader::uniswap_v2` 和 `Reader::uniswap_v3` 读取完整概览。`Reader::call` 支持单独调用 `V2Pair`、`V3Pool` 的读取函数，也可传入自定义的 Alloy `SolCall`。
+
+单节点可直接使用 `Reader::new(url)?`，多节点 `Pool` 需要明确指定链 ID。`run` 中的闭包可能重试或并发执行，请避免副作用。
 
 ## 从源码构建
 

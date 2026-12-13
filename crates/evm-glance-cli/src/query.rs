@@ -1,4 +1,5 @@
 //! Turn the short shell syntax into typed arguments before any RPC is sent.
+use crate::{pool_query::PoolQuery, template::Template, view::Field};
 use evm_glance::{Address, Info, Overview, ReadError, Reader, U256};
 use serde::{Deserialize, Serialize};
 
@@ -16,12 +17,14 @@ pub enum Query {
     Owner(U256),
     TokenUri(U256),
     Uri(U256),
+    Pool(PoolQuery),
 }
 
 #[derive(Serialize, Deserialize)]
 pub enum Answer {
     Info(Box<Summary>),
     Scalar { raw: String, decimals: Option<u8> },
+    View(Vec<Field>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -47,6 +50,7 @@ pub struct Summary {
 /// field. Presentation details such as colors do not belong in the cache key.
 #[derive(Clone, Copy, Serialize)]
 pub struct ReadOptions {
+    pub template: Template,
     pub extended: bool,
     pub scale: bool,
     pub account: Option<Address>,
@@ -57,7 +61,7 @@ impl Answer {
     pub fn complete(&self) -> bool {
         match self {
             Self::Info(summary) => !matches!(&summary.data, Metadata::Extended(o) if o.incomplete),
-            Self::Scalar { .. } => true,
+            Self::Scalar { .. } | Self::View(_) => true,
         }
     }
 }
@@ -73,11 +77,13 @@ impl Summary {
     ) -> Result<Self, ReadError> {
         let metadata = async {
             if options.extended {
-                rpc.overview(token, block)
+                rpc.overview_as(token, block, options.template.protocol())
                     .await
                     .map(|v| Metadata::Extended(Box::new(v)))
             } else {
-                rpc.info(token, block).await.map(Metadata::Basic)
+                rpc.info_as(token, block, options.template.protocol())
+                    .await
+                    .map(Metadata::Basic)
             }
         };
         let account = async {
@@ -133,7 +139,7 @@ pub(crate) fn address(s: &str) -> Result<Address, String> {
     Ok(Address::from_word(value.into()))
 }
 
-fn token_id(s: &str) -> Result<U256, String> {
+pub(crate) fn token_id(s: &str) -> Result<U256, String> {
     let n = match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
         Some(hex) if !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) => {
             U256::from_str_radix(hex, 16)
@@ -147,6 +153,33 @@ fn token_id(s: &str) -> Result<U256, String> {
 }
 
 impl Query {
+    pub fn parse_for(template: Template, args: &[String]) -> Result<Self, String> {
+        if template.is_pool()
+            && let Some(query) = PoolQuery::parse(template, args)?
+        {
+            return Ok(Self::Pool(query));
+        }
+        let query = Self::parse(args)?;
+        let valid = template == Template::Auto
+            || (template
+                .getters()
+                .iter()
+                .any(|(field, _)| *field == query.field())
+                && match query {
+                    Self::MultiBalance(..) => template == Template::Erc1155,
+                    Self::Balance(_) => template != Template::Erc1155,
+                    _ => true,
+                });
+        if !valid {
+            return Err(format!(
+                "invalid query for {}; use evg templates {}",
+                template.name(),
+                template.name()
+            ));
+        }
+        Ok(query)
+    }
+
     pub fn parse(args: &[String]) -> Result<Self, String> {
         let Some((field, rest)) = args.split_first() else {
             return Ok(Self::Info);
@@ -197,11 +230,25 @@ impl Query {
             Self::Owner(_) => "ownerOf",
             Self::TokenUri(_) => "tokenURI",
             Self::Uri(_) => "uri",
+            Self::Pool(query) => query.field(),
         }
     }
 
     pub fn is_amount(self) -> bool {
         matches!(self, Self::Balance(_) | Self::Allowance(..) | Self::Supply)
+            || matches!(self, Self::Pool(q) if q.is_amount())
+    }
+
+    pub fn uses_decimals(self) -> bool {
+        self.is_amount() || matches!(self, Self::Pool(q) if q.uses_decimals())
+    }
+
+    pub fn is_info(self) -> bool {
+        self == Self::Info || matches!(self, Self::Pool(q) if q.is_info())
+    }
+
+    pub fn is_group(self) -> bool {
+        self.is_info() || matches!(self, Self::Pool(q) if q.is_group())
     }
 
     /// Quantities accept scientific or fixed-exponent display; token IDs,
@@ -220,6 +267,7 @@ impl Query {
         options: ReadOptions,
     ) -> Result<Answer, ReadError> {
         let raw = match self {
+            Self::Pool(query) => return query.read(rpc, token, block, options).await,
             Self::Info => {
                 return Ok(Answer::Info(Box::new(
                     Summary::read(rpc, token, block, options).await?,

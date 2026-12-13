@@ -41,13 +41,13 @@ mod abi {
     }
 }
 
-/// Best-effort classification from the contract's responses at one block.
+/// Token standard inferred from a contract's responses or selected by the caller.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Protocol {
     Erc20,
     Erc721,
     Erc1155,
-    /// Insufficient or conflicting evidence.
+    /// Insufficient or conflicting evidence. As input this requests detection.
     Unknown,
 }
 
@@ -208,28 +208,65 @@ impl Reader {
     /// ERC-165 declarations take precedence over ERC-20 heuristics. Contracts can
     /// return arbitrary data, so a classification cannot certify compliance.
     pub async fn info(&self, token: Address, block: u64) -> Result<Info, ReadError> {
-        Ok(self.base(token, block).await?.info)
+        self.info_as(token, block, Protocol::Unknown).await
+    }
+
+    /// Read metadata using a caller-selected standard. The selection determines
+    /// which getters to try and skips protocol detection. A successful read
+    /// does not establish compliance. [Protocol::Unknown] uses [Self::info]'s
+    /// automatic detection.
+    pub async fn info_as(
+        &self,
+        token: Address,
+        block: u64,
+        protocol: Protocol,
+    ) -> Result<Info, ReadError> {
+        Ok(self.base(token, block, protocol).await?.info)
     }
 
     // Retain the code length and any balance already read for classification.
-    async fn base(&self, token: Address, block: u64) -> Result<Overview, ReadError> {
+    async fn base(
+        &self,
+        token: Address,
+        block: u64,
+        template: Protocol,
+    ) -> Result<Overview, ReadError> {
         let code_size = self.code_at(token, block).await?.len();
         if code_size == 0 {
             return Err(ReadError::NoCode { token, block });
         }
 
-        let (name, symbol, decimals, total_supply, declared) = tokio::try_join!(
+        // ERC-721 enumeration can provide totalSupply(). Skip that probe for
+        // ERC-1155, where a collection total would not describe a given ID.
+        // Neither template uses ERC-20 decimal precision.
+        let (name, symbol, decimals, total_supply, selected) = tokio::try_join!(
             self.name(token, block),
             self.symbol(token, block),
-            self.decimals(token, block),
-            optional(self.total_supply(token, block)),
-            self.declared_protocol(token, block),
+            async {
+                match template {
+                    Protocol::Unknown | Protocol::Erc20 => self.decimals(token, block).await,
+                    Protocol::Erc721 | Protocol::Erc1155 => Ok(None),
+                }
+            },
+            async {
+                if template == Protocol::Erc1155 {
+                    Ok(None)
+                } else {
+                    optional(self.total_supply(token, block)).await
+                }
+            },
+            async {
+                match template {
+                    Protocol::Unknown => self.declared_protocol(token, block).await,
+                    protocol => Ok(Some(protocol)),
+                }
+            },
         )?;
 
         // ERC-20 makes decimals optional. For older implementations, probe two
         // required getters using the contract's address without assuming a holder.
         let mut self_balance = None;
-        let protocol = match declared {
+        let protocol = match selected {
             Some(protocol) => protocol,
             None if total_supply.is_none() => Protocol::Unknown,
             None if decimals.is_some() => Protocol::Erc20,
@@ -271,7 +308,19 @@ impl Reader {
     /// extra reads. Base metadata errors propagate as in [Self::info], while
     /// RPC failures on the extra reads set [Overview::incomplete].
     pub async fn overview(&self, token: Address, block: u64) -> Result<Overview, ReadError> {
-        let mut result = self.base(token, block).await?;
+        self.overview_as(token, block, Protocol::Unknown).await
+    }
+
+    /// Fetch [Self::info_as] and runtime code size. An explicitly selected
+    /// [Protocol::Erc20] also requests the extra reads of [Self::overview],
+    /// with the same [Overview::incomplete] flag for partial RPC failures.
+    pub async fn overview_as(
+        &self,
+        token: Address,
+        block: u64,
+        protocol: Protocol,
+    ) -> Result<Overview, ReadError> {
+        let mut result = self.base(token, block, protocol).await?;
         if result.info.protocol != Protocol::Erc20 {
             return Ok(result);
         }
@@ -495,7 +544,7 @@ async fn request<T>(
 
 // Optional queries may fail at the contract level. A transport error, a rate
 // limit, or missing historical state must still fail the enclosing operation.
-async fn optional<T>(
+pub(crate) async fn optional<T>(
     call: impl Future<Output = Result<T, ReadError>>,
 ) -> Result<Option<T>, ReadError> {
     match call.await {
@@ -553,6 +602,31 @@ mod tests {
             false.abi_encode(), // No ERC-165 declaration.
         ] {
             rpc.push_success(&Bytes::from(bytes));
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_metadata_skips_detection_and_unrelated_getters() {
+        for protocol in [Protocol::Erc20, Protocol::Erc721, Protocol::Erc1155] {
+            let (reader, rpc) = Reader::mocked();
+            rpc.push_success(&Bytes::from_static(&[0x60, 0x00]));
+            rpc.push_success(&Bytes::from("Example".abi_encode()));
+            rpc.push_failure_msg("execution reverted"); // optional symbol()
+            if protocol == Protocol::Erc20 {
+                // Missing decimals must not trigger balance and allowance probes.
+                rpc.push_success(&Bytes::new());
+            }
+            let supply = (protocol != Protocol::Erc1155).then_some(U256::from(1_000));
+            if let Some(supply) = supply {
+                rpc.push_success(&Bytes::from(supply.abi_encode()));
+            }
+            // An extra RPC here would exhaust the mock, failing the query.
+            let info = reader.info_as(Address::ZERO, 10, protocol).await.unwrap();
+            assert_eq!(info.protocol, protocol);
+            assert_eq!(info.name.as_deref(), Some("Example"));
+            assert_eq!((info.symbol, info.decimals), (None, None));
+            assert_eq!(info.total_supply, supply);
+            assert!(rpc.read_q().is_empty());
         }
     }
 

@@ -1,9 +1,11 @@
-//! Typed EVM token reads. Use [Reader] for one node, or [Pool] to handle
-//! failover and race multiple endpoints at a common block height.
+//! Typed EVM token and liquidity pool reads. Use [Reader] for one node, or
+//! [Pool] to handle failover and race endpoints at a common block height.
 //!
 //! [Reader::info] fetches basic metadata. [Reader::overview] also reports
 //! runtime code size and probes common ERC-20 extensions. Check
 //! [Overview::incomplete] for RPC failures during those extra reads.
+//! [Reader::uniswap_v2] and [Reader::uniswap_v3] query a pair or pool
+//! explicitly. For individual getters, use [Reader::call] with [uniswap].
 //!
 //! ```no_run
 //! use evm_glance::{Pool, Strategy, chain, resolve};
@@ -23,12 +25,14 @@ mod amount;
 mod pool;
 mod reader;
 mod registry;
+pub mod uniswap;
 
 pub use alloy::primitives::{Address, U256};
 pub use amount::*;
 pub use pool::*;
 pub use reader::*;
 pub use registry::*;
+pub use uniswap::{PoolToken, UniswapV2, UniswapV3};
 
 /// The input did not identify a known token on the requested network.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]

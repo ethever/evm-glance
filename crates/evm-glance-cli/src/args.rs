@@ -11,10 +11,13 @@ use crate::{
 
 const EXAMPLES: &str = "Examples:
   evg weth                                     Token overview
-  evg weth balanceOf 0                         Zero address balance
+  evg erc20 weth balanceOf 0                   Zero address balance
+  evg uniswap-v2 ADDRESS getReserves            Pair reserves and timestamp
+  evg uniswap-v3 ADDRESS slot0                  Pool price, tick and state
   evg weth --unit 'e*'                         Scientific notation
   evg weth balanceOf 0 -o value --unit token    Balance in WETH
-  evg weth -o json                             Overview as JSON";
+  evg templates uniswap-v3                     List a template's queries
+  evg completions bash                         Print a Bash completion script";
 
 const REFERENCE: &str = "Queries after evg TOKEN:
   name, symbol, decimals, totalSupply, address
@@ -28,6 +31,13 @@ Use 0, zero or az for the zero address. OWNER and SPENDER also accept 40 hex
 digits, 0x-prefixed hex (1–40 digits) or a 160-bit unsigned decimal integer.
 Exactly 40 bare digits count as hex. IDs accept decimal or 0x-prefixed hex.
 
+Templates: evg TEMPLATE TARGET [QUERY]...
+  evg templates [NAME]      List templates or show one template's queries
+  auto                      Detect the token interface (default)
+  erc20, erc721, erc1155    Select a token interface explicitly
+  uniswap-v2 ADDRESS        Pair reserves, cumulative prices and LP token state
+  uniswap-v3 ADDRESS        Pool price, liquidity, fees, ticks and positions
+
 Pipes:
   Use - in one argument to read one input per line from stdin.
   printf 'weth\\nwbnb\\n' | evg - symbol
@@ -35,7 +45,12 @@ Pipes:
 
 Cache commands:
   evg cache info            Show size, expiry and limits
-  evg cache clear           Remove all cached results";
+  evg cache clear           Remove all cached results
+
+Shell completion (offline):
+  evg completions SHELL     Print a script for bash, zsh, fish, powershell
+                            or elvish. Keep evg on PATH.
+  source <(evg completions bash)";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub(crate) enum Output {
@@ -49,7 +64,11 @@ pub(crate) enum Output {
 #[command(
     name = "evg",
     version,
-    about = "Read EVM token state by address or symbol",
+    about = "Read EVM token and Uniswap pool state",
+    override_usage = "evg [OPTIONS] [TOKEN] [QUERY]...
+       evg [OPTIONS] TEMPLATE TARGET [QUERY]...
+       evg templates [NAME]
+       evg completions SHELL",
     after_help = format!("{EXAMPLES}\n\nUse evg --help for all options and supported queries."),
     after_long_help = format!("{EXAMPLES}\n\n{REFERENCE}"),
     group(ArgGroup::new("format").args(["output", "raw", "pretty", "json", "units"]))
@@ -59,7 +78,7 @@ pub(crate) struct Cli {
     pub(crate) token: Option<String>,
 
     /// Field and arguments, or an owner address. Omit for an overview
-    #[arg(value_name = "QUERY")]
+    #[arg(value_name = "QUERY", allow_negative_numbers = true)]
     pub(crate) query: Vec<String>,
 
     /// List built-in symbols offline, optionally filtered by --chain
@@ -247,6 +266,16 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn signed_pool_indices_keep_following_options_parseable() {
+        for getter in ["ticks", "tickBitmap"] {
+            let cli = Cli::parse_from(["evg", "uniswap-v3", "pool", getter, "-60", "-o", "json"]);
+            assert_eq!(cli.query, ["pool", getter, "-60"]);
+            assert_eq!(cli.output, Some(Output::Json));
+        }
+        assert!(Cli::try_parse_from(["evg", "uniswap-v3", "pool", "--typo"]).is_err());
     }
 
     #[test]

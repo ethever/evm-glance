@@ -1,8 +1,12 @@
 mod args;
 mod cache;
+mod completion;
 mod config;
 mod output;
+mod pool_query;
 mod query;
+mod template;
+mod view;
 
 use std::{
     collections::{HashMap, hash_map::Entry},
@@ -22,6 +26,7 @@ use output::{Format, Record};
 use query::{Answer, Query, ReadOptions};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use template::Template;
 
 #[derive(Debug, Error)]
 enum Error {
@@ -47,6 +52,7 @@ fn input_error(token: &str, err: ResolveError) -> Error {
 
 struct Session<'a> {
     cli: &'a Cli,
+    template: Template,
     config: Config,
     cache: Option<Cache>,
     // Keep one block and one rotation cursor per network for the entire stream.
@@ -66,7 +72,7 @@ struct StoredAnswer {
 
 impl Session<'_> {
     async fn row(&mut self, token: &str, args: &[String]) -> Result<String, Error> {
-        let query = Query::parse(args).map_err(Error::Usage)?;
+        let query = Query::parse_for(self.template, args).map_err(Error::Usage)?;
         if query != Query::Info
             && (self.cli.account.is_some() || self.cli.basic || self.cli.extended)
         {
@@ -95,6 +101,7 @@ impl Session<'_> {
             && let (Some(id), Some(address)) = (expected, resolved)
         {
             return Record {
+                template: self.template,
                 chain_id: id,
                 block: None,
                 cache_age_secs: None,
@@ -110,9 +117,11 @@ impl Session<'_> {
         }
 
         let options = ReadOptions {
+            template: self.template,
             extended: query == Query::Info
                 && (self.cli.extended || (format == Format::Pretty && !self.cli.basic)),
-            scale: query.is_amount()
+            scale: query.uses_decimals()
+                && self.template != Template::Erc721
                 && matches!(unit, AmountFormat::Auto | AmountFormat::Token)
                 && matches!(format, Format::Pretty | Format::Value),
             account: self.cli.account,
@@ -154,6 +163,7 @@ impl Session<'_> {
             && resolved.is_none_or(|address| saved.address == address)
         {
             return Record {
+                template: self.template,
                 chain_id: saved.chain_id,
                 block: Some(saved.block),
                 cache_age_secs: Some(hit.age_secs),
@@ -179,6 +189,7 @@ impl Session<'_> {
             .run(|rpc, height| query.read(rpc, address, height, options))
             .await?;
         let record = Record {
+            template: self.template,
             chain_id,
             block: Some(block),
             cache_age_secs: None,
@@ -267,6 +278,33 @@ fn manage_cache(cli: &Cli, settings: cache::Settings) -> Result<u8, Error> {
 }
 
 async fn run(mut cli: Cli) -> Result<u8, Error> {
+    if let Some(result) = completion::run(&cli) {
+        return result;
+    }
+    if cli.token.as_deref() == Some("templates") {
+        if cli.raw || cli.units || cli.unit.is_some() || cli.output == Some(Output::Value) {
+            return Err(Error::Usage(
+                "expected evg templates [NAME] [-o auto|table|json]".into(),
+            ));
+        }
+        let chosen = match cli.query.as_slice() {
+            [] => None,
+            [name] => Some(Template::parse(name).ok_or_else(|| {
+                Error::Usage(format!("unknown template {name:?}; use evg templates"))
+            })?),
+            _ => return Err(Error::Usage("expected evg templates [NAME]".into())),
+        };
+        let json = cli.json || cli.output == Some(Output::Json);
+        let pretty = cli.pretty
+            || cli.output == Some(Output::Table)
+            || (!json && io::stdout().is_terminal());
+        writeln!(
+            io::stdout().lock(),
+            "{}",
+            output::templates(chosen, json, pretty, cli.color)
+        )?;
+        return Ok(0);
+    }
     if cli.list {
         output::list(&cli, &mut io::stdout().lock())?;
         return Ok(0);
@@ -274,6 +312,32 @@ async fn run(mut cli: Cli) -> Result<u8, Error> {
     if cli.token.is_none() && io::stdin().is_terminal() {
         Cli::command().print_help()?;
         return Ok(0);
+    }
+    // Only the leading command can request cache management. A template's
+    // target must never be reinterpreted as an administrative command.
+    let cache_command = cli.token.as_deref() == Some("cache");
+    let selected = cli.token.as_deref().and_then(Template::parse);
+    let template = selected.unwrap_or_default();
+    if selected.is_some() {
+        if cli.query.is_empty() {
+            return Err(Error::Usage(format!(
+                "expected evg {} TARGET [GETTER ...]; use evg templates {}",
+                template.name(),
+                template.name()
+            )));
+        }
+        cli.token = Some(cli.query.remove(0));
+    }
+    if template.is_pool() && (cli.account.is_some() || cli.basic || cli.extended) {
+        return Err(Error::Usage(format!(
+            "--account, --basic and --extended apply to ERC token overviews; use evg templates {} for pool getters",
+            template.name()
+        )));
+    }
+    if (template == Template::Erc1155 && cli.account.is_some())
+        || (template == Template::Erc721 && cli.spender.is_some())
+    {
+        return Err(Error::Usage("this template does not support those account overview fields; use a getter from evg templates NAME".into()));
     }
     if cli.rpc_url.is_empty()
         && let Ok(url) = env::var("ETH_RPC_URL")
@@ -285,7 +349,7 @@ async fn run(mut cli: Cli) -> Result<u8, Error> {
     } else {
         Config::load(cli.config.as_deref()).map_err(Error::Usage)?
     };
-    if cli.token.as_deref() == Some("cache") {
+    if cache_command {
         return manage_cache(&cli, config.cache);
     }
     // Local cache failures must never turn a healthy chain read into a CLI error.
@@ -298,6 +362,7 @@ async fn run(mut cli: Cli) -> Result<u8, Error> {
     fields.append(&mut cli.query);
     let mut session = Session {
         cli: &cli,
+        template,
         config,
         cache,
         snapshots: HashMap::new(),
@@ -337,6 +402,7 @@ async fn run(mut cli: Cli) -> Result<u8, Error> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
+    completion::complete();
     match run(Cli::parse()).await {
         Ok(status) => ExitCode::from(status),
         // A downstream consumer such as head may have all the data it needs.

@@ -2,22 +2,94 @@
 
 English · [简体中文](README.zh-CN.md)
 
-`evg` reads EVM token contracts by address or symbol. Give it a token for an overview, add an account for its balance, or ask for a specific field. No wallet, ABI file or API key required.
+`evg` reads EVM tokens, Uniswap V2 pairs and Uniswap V3 pools from the terminal. Request an overview or call a single getter by name. No wallet, ABI file or API key required.
 
 ![WETH overview with totalSupply and balanceOf(self) both shown at e18](docs/terminal.png)
 
 ```sh
-cargo install --locked --git https://github.com/ethever/evm-glance --tag v0.1.4 evm-glance-cli
+cargo install --locked --git https://github.com/ethever/evm-glance --tag v0.2.0 evm-glance-cli
 
 evg weth -b 26621992
 evg weth balanceOf 0 -b 26621993 -o value  # 1088.924170800877388827e18
+evg templates uniswap-v3                   # Browse getters offline
+evg uniswap-v3 0x8ad599c3A0ff1De082011EFDDc58f1908eb6e6D8 slot0
 ```
 
 WETH has 18 decimals, so the number before `e18` is the amount in WETH. At block `26621992`, the overview shows `2185290.854550696807822008e18` for `totalSupply` and `767.100783330521695752e18` for the contract's own `balanceOf(self)`. The second query checks the balance of the zero address (`0`) one block later.
 
 Without `-b`, a matching [cached result](#local-result-cache) can be **up to 12 hours old** by default. Run `evg weth --refresh` to query the current block and update the cache. Use `evg -h` for a quick reference, `evg --help` for grouped options and examples, or `evg --list` to browse [six networks](docs/tokens.md) offline.
 
-## Query a field
+## Built-in templates
+
+`evg [TEMPLATE] TARGET [GETTER [ARGS...]]` reads an overview when you omit the getter. A token target can be a contract address or a built-in symbol. For pools, pass the pair or pool contract address.
+
+```sh
+evg templates                  # List the five explicit templates
+evg templates uniswap-v2       # Getters and argument names
+evg templates uniswap-v3 -o json
+evg erc20 usdc balanceOf 0
+```
+
+All `evg templates` commands work offline. Omitting the template selects `auto`. For example, `evg weth` and `evg auto weth` both infer the token standard. Explicit templates skip detection and constrain the available getters. They cannot verify a contract's provenance or compliance.
+
+| Template | Example query after the target |
+| --- | --- |
+| `erc20` | `allowance OWNER SPENDER` |
+| `erc721` | `ownerOf ID`, `tokenURI ID` |
+| `erc1155` | `balanceOf OWNER ID`, `uri ID` |
+| `uniswap-v2` or `v2` | `getReserves`, `reserve0`, `balanceOf OWNER` |
+| `uniswap-v3` or `v3` | `slot0`, `tick`, `liquidity`, `ticks -60` |
+
+In both pool overviews, `token0` and `token1` show the underlying contract addresses. The rows `token0.balanceOf(pool)` and `token1.balanceOf(pool)` show the pool's actual holdings. In JSON, use `.token0.address` and `.token0.balance` for the first token, and `.token1.address` and `.token1.balance` for the second.
+
+### Uniswap V2 pair
+
+```sh
+pair=0xB4e16d0168e52d35CaCD2c6185b44281Ec28C9Dc
+evg -c 1 uniswap-v2 "$pair" -b 26622337
+evg -c 1 uniswap-v2 "$pair" getReserves -b 26622337
+evg -c 1 uniswap-v2 "$pair" reserve0 -b 26622337 -o value  # 7893961.759912e6
+evg -c 1 uniswap-v2 "$pair" balanceOf 0 -o value
+```
+
+![USDC/WETH V2 pair reserves and LP supply at Ethereum block 26622337](docs/uniswap-v2.png)
+
+For this Ethereum USDC/WETH pair, [`getReserves`](https://github.com/Uniswap/v2-core/blob/master/contracts/interfaces/IUniswapV2Pair.sol) returns `reserve0` (USDC, 6 decimals), `reserve1` (WETH, 18 decimals) and `blockTimestampLast`. Each is also available separately.
+
+At block `26622337`, JSON reports `"7893961759912"` and `"5320302420281181001456"` for the two reserves. The table displays `7893961.759912e6` and `5320.302420281181001456e18`. Stored reserves can differ from actual balances. The pair issues its own liquidity provider (LP) token, so `balanceOf` and `totalSupply` use the LP token's decimals.
+
+### Uniswap V3 pool
+
+```sh
+pool=0x8ad599c3A0ff1De082011EFDDc58f1908eb6e6D8
+evg -c 1 uniswap-v3 "$pool" -b 26622337
+evg -c 1 uniswap-v3 "$pool" slot0 -b 26622337 -o json | jq '.value.tick'  # 203299
+evg -c 1 uniswap-v3 "$pool" tick -o value
+evg -c 1 uniswap-v3 "$pool" liquidity
+evg -c 1 uniswap-v3 "$pool" ticks -60
+```
+
+![USDC/WETH V3 pool at Ethereum block 26622337 with tick 203299 and fee 3000](docs/uniswap-v3.png)
+
+This Ethereum USDC/WETH pool reports a [`fee`](https://github.com/Uniswap/v3-core/blob/main/contracts/interfaces/pool/IUniswapV3PoolImmutables.sol) of `3000` in millionths (0.3%). `tick` reads the current tick from `slot0`. `ticks -60` reads the [state](https://github.com/Uniswap/v3-core/blob/main/contracts/interfaces/pool/IUniswapV3PoolState.sol) at a particular signed tick. `positions KEY` requires `0x` followed by 64 hex digits for the pool's 32-byte position key. A position manager's NFT ID cannot be used here.
+
+`sqrtPriceX96` (Q64.96), active `liquidity` and fee growth accumulators stay in their exact integer encodings. `protocolFees` and `tokensOwed0`/`tokensOwed1` use the respective token's decimals for display.
+
+In JSON, wide integers and amounts are decimal strings. A tuple getter puts its members under `.value`. An overview nests them under the getter name, e.g. `.slot0.tick`. Missing optional fields appear as `—` in tables and `null` in JSON.
+
+## Shell completion
+
+Keep `evg` on `PATH`. Run the command for your shell and add it to the shell's startup file to pick up upgrades automatically. If Zsh completion is not initialized, run `autoload -Uz compinit && compinit` first.
+
+- **Bash** — `source <(evg completions bash)`
+- **Zsh** — `source <(evg completions zsh)`
+- **fish** — `evg completions fish | source`
+- **PowerShell** — `evg completions powershell | Out-String | Invoke-Expression`
+- **Elvish** — `eval (evg completions elvish | slurp)`
+
+Type `evg erc20 usdc bal` and press Tab. Suggestions for templates, symbols, getters and options come from the installed binary. Both registration and completion work offline with zero RPC calls.
+
+## Query a token field
 
 | After `evg TOKEN` | Result |
 | --- | --- |
@@ -43,7 +115,7 @@ Without `-b`, a matching [cached result](#local-result-cache) can be **up to 12 
 
 `TOKEN` still requires a full contract address or a built-in symbol. For example, `evg weth 0` is shorthand for `evg weth balanceOf 0`.
 
-## Read the overview
+## Read a token overview
 
 ```sh
 evg usdc --basic
@@ -66,10 +138,10 @@ The terminal keeps missing fields visible as `—`. JSON uses `null`. Actual val
 
 | Layout | Result |
 | --- | --- |
-| `auto` (default) | Tables on screen. In a pipe or file, overviews use JSON and single fields use plain values. Piped amounts stay raw unless you set `--unit` or `[display].unit`. |
+| `auto` (default) | Tables on screen. In a pipe or file, overviews and tuple getters use JSON. Single fields use plain values. Piped amounts stay raw unless you set `--unit` or `[display].unit`. |
 | `table` | Force the terminal view, including labels, even in a pipe. |
 | `json` | One object per line with query context. Amounts are always exact decimal strings in base units. JSON ignores `--unit`. |
-| `value` | Print one field per line. Amounts use the same unit as tables, even in a pipe. |
+| `value` | Print one scalar per line, e.g. `reserve0` or `tick`. Amounts use the same unit as tables, even in a pipe. |
 
 Tables and `-o value` use the contract's **`decimals()` as the exponent** by default. For example, 12 WETH prints as `12e18` and 12 USDC as `12e6`. Multiplying the number before `e` by 10 raised to that exponent recovers the exact on-chain integer. If `decimals()` is unavailable, `evg` falls back to `e*`.
 
@@ -176,7 +248,9 @@ evg cache clear                         # Remove all cached results
 
 With one custom node and no pinned chain, a hit reports the chain ID and block from the earlier read. If the endpoint switches networks or the chain reorganizes, use `--refresh` to check again. A failed refresh returns an error and leaves the previous entry intact.
 
-Cache entries distinguish the CLI version, ordered endpoints, strategy, chain selection, block request (`latest` or a height), token, normalized query and read options. The first two commands share a read because `0` and `zero` resolve to the same address and both use JSON.
+Cache entries distinguish the CLI version, ordered endpoints, strategy, chain selection, block request (`latest` or a height), template, target, normalized query and read options. The first two commands share a read because `0` and `zero` resolve to the same address and both use JSON.
+
+Each template has its own cache entries. A full V2 or V3 overview includes both underlying tokens' metadata, so its table and JSON views share a cached read. Each successful overview comes from one node at one block, including under `race` and `fallback`.
 
 For single-field `balanceOf OWNER`, `allowance` and `totalSupply` queries, `default` and `token` read `decimals()` at the same block as the amount and share a cache entry. JSON, raw integers, `e*` and fixed exponents skip this metadata and share a separate entry.
 
@@ -185,12 +259,12 @@ Only complete, successful reads are stored. The lifetime starts at insertion and
 ## Embed the Rust library
 
 ```sh
-cargo add --git https://github.com/ethever/evm-glance --tag v0.1.4 evm-glance
+cargo add --git https://github.com/ethever/evm-glance --tag v0.2.0 evm-glance
 cargo add tokio --features macros,rt-multi-thread
 ```
 
 ```rust
-use evm_glance::{Pool, Strategy, chain, resolve};
+use evm_glance::{Pool, Strategy, chain, resolve, uniswap::V3Pool};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -200,11 +274,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let weth = resolve(at.chain_id, "weth")?;
     let view = at.run(|rpc, block| rpc.overview(weth, block)).await?;
     println!("{weth} @ {} {view:?}", at.block);
+
+    let pair = resolve(at.chain_id, "0xB4e16d0168e52d35CaCD2c6185b44281Ec28C9Dc")?;
+    let v2 = at.run(|rpc, block| rpc.uniswap_v2(pair, block)).await?;
+    println!("reserve0 {}", v2.reserve0);
+
+    let pool_addr = resolve(at.chain_id, "0x8ad599c3A0ff1De082011EFDDc58f1908eb6e6D8")?;
+    // For a full V3 overview, use at.run(|rpc, block| rpc.uniswap_v3(pool_addr, block)).await?
+    let slot = at.run(|rpc, block| rpc.call(pool_addr, V3Pool::slot0Call {}, block)).await?;
+    println!("tick {}  sqrtPriceX96 {}", slot.tick, slot.sqrtPriceX96);
     Ok(())
 }
 ```
 
-Reuse `at` for related reads. `Reader::overview` includes the extra fields. Use `Reader::info` for basic metadata or `Reader::call` for a custom Alloy `SolCall`. `Reader::new(url)?` works with a single endpoint. A pool may run a closure concurrently or retry it, so keep the closure free of side effects.
+Reuse `at` for related reads. `Reader::info` and `Reader::overview` infer the token standard. `info_as` and `overview_as` take a `Protocol` as their third argument. `Reader::uniswap_v2` and `Reader::uniswap_v3` read full pool overviews. `Reader::call` accepts individual `V2Pair` and `V3Pool` getters or a custom Alloy `SolCall`.
+
+`Reader::new(url)?` works with a single endpoint. A `Pool` may run a closure concurrently or retry it, so keep the closure free of side effects.
 
 ## Build and test
 
