@@ -1,3 +1,4 @@
+mod args;
 mod cache;
 mod config;
 mod output;
@@ -7,138 +8,20 @@ use std::{
     collections::{HashMap, hash_map::Entry},
     env,
     io::{self, BufRead, IsTerminal, Write},
-    path::PathBuf,
     process::ExitCode,
 };
 
-use clap::{ArgGroup, CommandFactory, Parser};
-use evm_glance::{Address, Pool, PoolError, ResolveError, Snapshot, resolve};
+use clap::{CommandFactory, Parser};
+use evm_glance::{Address, AmountFormat, Pool, PoolError, ResolveError, Snapshot, resolve};
 use thiserror::Error;
 
+use args::{Cli, Output};
 use cache::Cache;
-use config::{Config, Policy};
+use config::Config;
 use output::{Format, Record};
 use query::{Answer, Query, ReadOptions};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-
-const EXAMPLES: &str = "Queries:
-  evg weth                        Overview of Ethereum WETH
-  evg wbnb                        Overview of BNB Smart Chain WBNB
-  evg TOKEN --account OWNER [--spender SPENDER]  Add balance and allowance
-  evg TOKEN name|symbol|decimals|totalSupply|address
-  evg TOKEN OWNER                 Short for balanceOf OWNER
-  evg TOKEN balanceOf OWNER [ID]  ERC-20, ERC-721 or ERC-1155 (with ID)
-  evg weth balanceOf 0            Zero address balance, same as evg weth 0
-  evg TOKEN allowance OWNER SPENDER
-  evg TOKEN ownerOf ID            ERC-721 owner
-  evg TOKEN tokenURI ID           ERC-721 metadata URI
-  evg TOKEN uri ID                ERC-1155 metadata URI template
-
-OWNER and SPENDER accept 40 hex digits, 0x-prefixed hex (1–40 digits), or an
-unsigned decimal integer up to 160 bits. Exactly 40 bare digits count as hex.
-Short values are padded on the left. Use 0, zero or az for the zero address.
-Aliases include balance and bal for balanceOf, and supply for totalSupply.
-
-Cache:
-  evg cache info [--json]        Inspect cache size, expiry and limits
-  evg cache clear [--json]       Remove local results
-  evg --no-cache usdc            Bypass the cache for this run
-
-Pipes:
-  evg weth | jq -r .total_supply
-  printf 'weth\\nwbnb\\n' | evg - symbol
-  evg usdc balanceOf - --units < holders.txt
-
-A pipe gets one JSON object per overview or one plain value per field.
-Use - for one positional argument to read it line by line from stdin.
-Run evg --list to see built-in aliases. ETH_RPC_URL also works.";
-
-#[derive(Parser)]
-#[command(name="evg", version, about="Read EVM token state by address or symbol", after_help=EXAMPLES)]
-#[command(group(ArgGroup::new("format").args(["raw","pretty","json","units"])))]
-struct Cli {
-    /// Contract address, built-in token shortcut, or - for stdin
-    token: Option<String>,
-
-    /// Field and arguments, or just an owner address
-    #[arg(value_name = "QUERY")]
-    query: Vec<String>,
-
-    /// Network name or numeric chain ID
-    #[arg(short, long, env="EVG_CHAIN", value_parser=config::chain_id)]
-    chain: Option<u64>,
-
-    /// HTTP(S) endpoint. Repeat or use a comma-separated list
-    #[arg(
-        short,
-        long,
-        env = "EVG_RPC_URLS",
-        hide_env_values = true,
-        value_delimiter = ',',
-        value_name = "URL"
-    )]
-    rpc_url: Vec<String>,
-
-    /// Multi-node selection policy
-    #[arg(short, long, env = "EVG_STRATEGY", value_enum)]
-    strategy: Option<Policy>,
-
-    /// Read at a fixed height instead of the current head
-    #[arg(short, long, value_name = "HEIGHT")]
-    block: Option<u64>,
-
-    /// Use this TOML file instead of $XDG_CONFIG_HOME/evg/config.toml
-    #[arg(long, env = "EVG_CONFIG", value_name = "FILE")]
-    config: Option<PathBuf>,
-
-    /// Skip the local configuration file
-    #[arg(long)]
-    no_config: bool,
-
-    /// Skip both cache lookups and writes
-    #[arg(long)]
-    no_cache: bool,
-
-    /// Show built-in shortcuts offline, optionally filtered with --chain
-    #[arg(short, long, conflicts_with_all=["token","units"])]
-    list: bool,
-
-    /// Include this account's balance in the overview
-    #[arg(long, value_name = "OWNER", value_parser = query::address, conflicts_with = "list")]
-    account: Option<Address>,
-
-    /// Also include allowance(OWNER, SPENDER) in the overview
-    #[arg(long, value_parser = query::address, requires = "account")]
-    spender: Option<Address>,
-
-    /// Skip optional contract and proxy queries in the table
-    #[arg(long, conflicts_with_all = ["extended", "list"])]
-    basic: bool,
-
-    /// Add contract and proxy details to JSON (default for tables)
-    #[arg(long, conflicts_with = "list")]
-    extended: bool,
-
-    /// Color tables. Use --pretty --color always to force colors in a pipe
-    #[arg(long, value_enum, default_value_t, env = "EVG_COLOR")]
-    color: clap::ColorChoice,
-
-    /// One compact JSON object per result
-    #[arg(short, long)]
-    json: bool,
-
-    /// Show the human-readable view even in a pipe
-    #[arg(short, long)]
-    pretty: bool,
-
-    /// Print a scalar value, using base units for amounts
-    #[arg(long)]
-    raw: bool,
-
-    /// Print an exact decimal amount using the contract's decimals()
-    #[arg(short, long)]
-    units: bool,
-}
 
 #[derive(Debug, Error)]
 enum Error {
@@ -170,6 +53,17 @@ struct Session<'a> {
     snapshots: HashMap<Option<u64>, Snapshot>,
 }
 
+/// A cached query is a snapshot, including the chain and block actually read.
+/// Keeping those alongside the answer prevents a TTL hit from being labelled
+/// with a newly requested or newly observed height.
+#[derive(Serialize, Deserialize)]
+struct StoredAnswer {
+    chain_id: u64,
+    block: u64,
+    address: Address,
+    answer: Answer,
+}
+
 impl Session<'_> {
     async fn row(&mut self, token: &str, args: &[String]) -> Result<String, Error> {
         let query = Query::parse(args).map_err(Error::Usage)?;
@@ -180,7 +74,16 @@ impl Session<'_> {
                 "--basic, --extended and --account apply to token overviews only".into(),
             ));
         }
-        let format = Format::choose(self.cli, query).map_err(|s| Error::Usage(s.into()))?;
+        let configured_unit = self.cli.unit.or(self.config.unit);
+        let unit = if self.cli.units {
+            AmountFormat::Token
+        } else if self.cli.raw {
+            AmountFormat::Raw
+        } else {
+            configured_unit.unwrap_or_default()
+        };
+        let format = Format::choose(self.cli, query, configured_unit.is_some())
+            .map_err(|s| Error::Usage(s.into()))?;
         let expected = self.config.expected_chain(self.cli, token);
         // Resolve locally first where possible. A single custom node can instead
         // supply the network via eth_chainId, e.g. on a private development chain.
@@ -194,91 +97,108 @@ impl Session<'_> {
             return Record {
                 chain_id: id,
                 block: None,
+                cache_age_secs: None,
                 address,
                 query,
                 answer: Answer::Scalar {
                     raw: address.to_string(),
-                    units: None,
+                    decimals: None,
                 },
             }
-            .render(format, self.cli.color)
+            .render(format, self.cli.color, unit)
             .map_err(Error::Unavailable);
         }
 
         let options = ReadOptions {
             extended: query == Query::Info
                 && (self.cli.extended || (format == Format::Pretty && !self.cli.basic)),
-            scale: query.is_amount() && matches!(format, Format::Pretty | Format::Units),
+            scale: query.is_amount()
+                && unit == AmountFormat::Token
+                && matches!(format, Format::Pretty | Format::Value),
             account: self.cli.account,
             spender: self.cli.spender,
         };
-        // A pinned height and an independently known chain are sufficient
-        // for a cache hit. Never use a cached "latest" height or infer the
-        // chain of an unpinned custom RPC from a previous invocation.
-        let (chain_id, block) = match expected.zip(self.cli.block) {
-            Some(pair) => pair,
-            None => {
-                let at = self.snapshot(expected).await?;
-                (at.chain_id, at.block)
-            }
-        };
-        let address = match resolved {
-            Some(a) => a,
-            None => resolve(chain_id, token).map_err(|e| input_error(token, e))?,
-        };
-
         let key = if self.cache.is_some() && query != Query::Address {
             let (urls, strategy) = self
                 .config
                 .endpoints(self.cli, expected)
                 .map_err(Error::Usage)?;
-            // A structured JSON tuple avoids concatenation collisions. Only the
-            // digest is persisted. No provider URL is stored in the database.
+            // The requested block (None for latest), not the newly observed
+            // head, identifies a TTL-cached query. This lookup must precede ALL
+            // RPC work, including chain ID and block-number requests.
+            let token_key = resolved.map_or_else(
+                || token.trim().to_ascii_lowercase(),
+                |address| address.to_string(),
+            );
             let identity = (
                 env!("CARGO_PKG_VERSION"),
                 urls,
                 format!("{strategy:?}"),
-                chain_id,
-                block,
-                address,
+                expected,
+                self.cli.block,
+                token_key,
                 query,
                 options,
             );
+            // Persist only the digest, never credentials inside RPC URLs.
             serde_json::to_vec(&identity).ok().map(Sha256::digest)
         } else {
             None
         };
-        let hit = key
-            .as_ref()
-            .and_then(|k| self.cache.as_mut()?.get(k))
-            .and_then(|bytes| serde_json::from_slice::<Answer>(&bytes).ok())
-            .filter(Answer::complete);
-        let cached = hit.is_some();
-        let answer = match hit {
-            Some(answer) => answer,
-            None => {
-                self.snapshot(expected)
-                    .await?
-                    .run(|rpc, height| query.read(rpc, address, height, options))
-                    .await?
+        if !self.cli.refresh
+            && let Some(hit) = key.as_ref().and_then(|k| self.cache.as_mut()?.get_entry(k))
+            && let Ok(saved) = serde_json::from_slice::<StoredAnswer>(&hit.data)
+            && saved.answer.complete()
+            && expected.is_none_or(|id| saved.chain_id == id)
+            && self.cli.block.is_none_or(|height| saved.block == height)
+            && resolved.is_none_or(|address| saved.address == address)
+        {
+            return Record {
+                chain_id: saved.chain_id,
+                block: Some(saved.block),
+                cache_age_secs: Some(hit.age_secs),
+                address: saved.address,
+                query,
+                answer: saved.answer,
             }
+            .render(format, self.cli.color, unit)
+            .map_err(Error::Unavailable);
+        }
+
+        // A miss or explicit refresh takes one chain-checked snapshot. If the
+        // network read fails, report the failure and retain any previous cache
+        // entry; an unsuccessful refresh must never silently return stale data.
+        let at = self.snapshot(expected).await?;
+        let chain_id = at.chain_id;
+        let block = at.block;
+        let address = match resolved {
+            Some(address) => address,
+            None => resolve(chain_id, token).map_err(|e| input_error(token, e))?,
         };
+        let answer = at
+            .run(|rpc, height| query.read(rpc, address, height, options))
+            .await?;
         let record = Record {
             chain_id,
             block: Some(block),
+            cache_age_secs: None,
             address,
             query,
             answer,
         };
         let text = record
-            .render(format, self.cli.color)
+            .render(format, self.cli.color, unit)
             .map_err(Error::Unavailable)?;
-        // Only store typed answers after a successful read and render. A
-        // different terminal width or color setting then needs no extra RPC.
-        if !cached
-            && record.answer.complete()
+        // Cache data, not terminal text. Changing exponents or colors reuses
+        // the same answer. Only token-unit reads need extra decimals metadata.
+        if record.answer.complete()
             && let (Some(cache), Some(key)) = (&mut self.cache, key)
-            && let Ok(bytes) = serde_json::to_vec(&record.answer)
+            && let Ok(bytes) = serde_json::to_vec(&StoredAnswer {
+                chain_id,
+                block,
+                address,
+                answer: record.answer,
+            })
         {
             cache.put(&key, &bytes);
         }
@@ -302,8 +222,17 @@ impl Session<'_> {
 }
 
 fn manage_cache(cli: &Cli, settings: cache::Settings) -> Result<u8, Error> {
-    let usage = || Error::Usage("expected evg cache info|clear [--json]".into());
-    if cli.no_cache || cli.units || cli.raw || cli.account.is_some() || cli.extended || cli.basic {
+    let usage = || Error::Usage("expected evg cache info|clear [-o json|table|auto]".into());
+    if cli.no_cache
+        || cli.refresh
+        || cli.units
+        || cli.raw
+        || cli.unit.is_some()
+        || cli.output == Some(Output::Value)
+        || cli.account.is_some()
+        || cli.extended
+        || cli.basic
+    {
         return Err(usage());
     }
     let action = match cli.query.as_slice() {
@@ -313,7 +242,11 @@ fn manage_cache(cli: &Cli, settings: cache::Settings) -> Result<u8, Error> {
     };
     let mut cache = Cache::open(settings)?;
     let mut stdout = io::stdout().lock();
-    let json = cli.json || (!cli.pretty && !stdout.is_terminal());
+    let json = match cli.output {
+        Some(Output::Json) => true,
+        Some(Output::Table) => false,
+        _ => cli.json || (!cli.pretty && !stdout.is_terminal()),
+    };
     if action == "clear" {
         let count = cache.clear()?;
         if json {

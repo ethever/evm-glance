@@ -50,6 +50,12 @@ pub struct Cache {
     settings: Settings,
 }
 
+pub struct CachedValue {
+    pub data: Vec<u8>,
+    /// Age since insertion, not since last access. Cache hits never renew it.
+    pub age_secs: u64,
+}
+
 impl Cache {
     pub fn open(settings: Settings) -> io::Result<Self> {
         let root = env::var_os("XDG_CACHE_HOME")
@@ -135,7 +141,7 @@ impl Cache {
         Ok(())
     }
 
-    pub fn get(&mut self, key: &[u8]) -> Option<Vec<u8>> {
+    pub fn get_entry(&mut self, key: &[u8]) -> Option<CachedValue> {
         if !self.settings.enabled {
             return None;
         }
@@ -149,10 +155,12 @@ impl Cache {
             params![key, cutoff, now],
         )
         .ok()?;
-        let value = tx
-            .query_row("SELECT data FROM entries WHERE key = ?", [key], |row| {
-                row.get(0)
-            })
+        let value: Option<(Vec<u8>, i64)> = tx
+            .query_row(
+                "SELECT data, written FROM entries WHERE key = ?",
+                [key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
             .optional()
             .ok()?;
         if value.is_some() {
@@ -164,7 +172,15 @@ impl Cache {
             );
         }
         let _ = tx.commit();
-        value
+        value.map(|(data, written)| CachedValue {
+            data,
+            age_secs: now.saturating_sub(written).max(0) as u64 / 1000,
+        })
+    }
+
+    #[cfg(test)]
+    fn get(&mut self, key: &[u8]) -> Option<Vec<u8>> {
+        self.get_entry(key).map(|entry| entry.data)
     }
 
     pub fn put(&mut self, key: &[u8], data: &[u8]) {

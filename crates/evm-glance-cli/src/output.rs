@@ -3,14 +3,15 @@ use clap::{ColorChoice, builder::styling::AnsiColor};
 use comfy_table::{
     ContentArrangement, ContentLineStyle, LineStyle, Table, presets::UTF8_FULL_CONDENSED,
 };
-use evm_glance::{Address, Info, Overview, ProxyStyle, TOKENS, chain, format_amount};
+use evm_glance::{
+    Address, AmountFormat, Info, Overview, Protocol, ProxyStyle, TOKENS, U256, chain,
+};
 use serde_json::json;
 use std::fmt::Display;
 use std::io::{self, IsTerminal, Write};
-use thousands::Separable;
 
 use crate::{
-    Cli,
+    Cli, Output,
     query::{Answer, Metadata, Query, Summary},
 };
 
@@ -19,28 +20,37 @@ pub enum Format {
     Pretty,
     Json,
     Raw,
-    Units,
+    Value,
 }
 
 impl Format {
-    pub fn choose(cli: &Cli, query: Query) -> Result<Self, &'static str> {
+    pub fn choose(cli: &Cli, query: Query, configured_unit: bool) -> Result<Self, &'static str> {
         if cli.units {
-            if !query.is_amount() {
+            if !query.is_quantity() {
                 return Err("--units needs balanceOf OWNER, allowance or totalSupply");
             }
-            Ok(Self::Units)
+            Ok(Self::Value)
         } else if cli.raw {
             if query == Query::Info {
                 return Err("--raw needs a single field, e.g. evg weth symbol");
             }
             Ok(Self::Raw)
-        } else if cli.json {
+        } else if cli.output == Some(Output::Value) {
+            if query == Query::Info {
+                return Err("--output value needs a field, e.g. evg weth balanceOf 0 -o value");
+            }
+            Ok(Self::Value)
+        } else if cli.json || cli.output == Some(Output::Json) {
             Ok(Self::Json)
-        } else if cli.pretty || io::stdout().is_terminal() {
+        } else if cli.pretty || cli.output == Some(Output::Table) || io::stdout().is_terminal() {
             Ok(Self::Pretty)
         } else if query == Query::Info {
             Ok(Self::Json)
+        } else if configured_unit {
+            Ok(Self::Value)
         } else {
+            // Preserve the automatic pipe contract unless the caller selects
+            // a unit or explicitly asks for a formatted value.
             Ok(Self::Raw)
         }
     }
@@ -154,10 +164,11 @@ impl Summary {
                 doc["account"]["allowance"] = json!(amount.to_string());
             }
         }
+        record.cache_json(&mut doc);
         doc.to_string()
     }
 
-    fn pretty(&self, r: &Record, p: Palette) -> String {
+    fn pretty(&self, r: &Record, p: Palette, unit: AmountFormat) -> String {
         let (info, extra) = self.parts();
         let mut t = table();
         let protocol = info.protocol.to_string().replace("erc", "ERC-");
@@ -167,11 +178,16 @@ impl Summary {
         // zero amount, false flag or zero address. Escape contract strings
         // before adding our own terminal styles.
         let missing = || p.paint("—", AnsiColor::BrightBlack, false);
-        let amount = |v| match info.decimals {
-            Some(n) => format_amount(v, n).separate_with_commas(),
-            None => format!("{v} (raw)"),
+        // ERC-721/1155 quantities count indivisible items. An ERC-20 with
+        // unknown decimals cannot be converted to token units; make the
+        // missing conversion explicit instead of silently mixing units.
+        let decimals = match info.protocol {
+            Protocol::Erc721 | Protocol::Erc1155 => Some(0),
+            _ => info.decimals,
         };
-        let optional_amount = |v: Option<_>| v.map_or_else(missing, |v| p.value(amount(v)));
+        let amount = |v| unit.format(v, decimals).ok();
+        let optional_amount =
+            |v: Option<_>| v.and_then(amount).map_or_else(missing, |v| p.value(v));
         let optional_address = |v: Option<_>| v.map_or_else(missing, |a| p.address(a));
         t.add_row([
             p.key("name"),
@@ -192,10 +208,16 @@ impl Summary {
         t.add_row([p.key("totalSupply"), optional_amount(info.total_supply)]);
         if let Some(a) = &self.account {
             t.add_row([p.key("account"), p.address(a.address)]);
-            t.add_row([p.key("balanceOf(account)"), p.value(amount(a.balance))]);
+            t.add_row([
+                p.key("balanceOf(account)"),
+                optional_amount(Some(a.balance)),
+            ]);
             if let Some((spender, v)) = a.approval {
                 t.add_row([p.key("spender"), p.address(spender)]);
-                t.add_row([p.key("allowance(account,spender)"), p.value(amount(v))]);
+                t.add_row([
+                    p.key("allowance(account,spender)"),
+                    optional_amount(Some(v)),
+                ]);
             }
         }
         if let Some(o) = extra {
@@ -237,6 +259,7 @@ impl Summary {
 pub struct Record {
     pub chain_id: u64,
     pub block: Option<u64>,
+    pub cache_age_secs: Option<u64>,
     pub address: Address,
     pub query: Query,
     pub answer: Answer,
@@ -250,12 +273,31 @@ impl Record {
         if let Some(b) = self.block {
             table.add_row([p.key("block"), b.to_string()]);
         }
+        if let Some(secs) = self.cache_age_secs {
+            let age = if secs >= 3600 {
+                format!("{}h {}m", secs / 3600, secs % 3600 / 60)
+            } else if secs >= 60 {
+                format!("{}m {}s", secs / 60, secs % 60)
+            } else {
+                format!("{secs}s")
+            };
+            table.add_row([
+                p.key("cache"),
+                p.paint(format!("hit · {age} old"), AnsiColor::BrightBlack, false),
+            ]);
+        }
         if self.query != Query::Address {
             table.add_row([p.key("address"), p.address(self.address)]);
         }
     }
 
-    fn scalar(&self, p: Palette, raw: &str, units: Option<&str>) -> String {
+    fn cache_json(&self, doc: &mut serde_json::Value) {
+        if let Some(age_secs) = self.cache_age_secs {
+            doc["cache"] = json!({"hit":true, "age_secs":age_secs});
+        }
+    }
+
+    fn scalar(&self, p: Palette, value: &str) -> String {
         // Resolve backwards only through the chain-scoped registry. A symbol()
         // returned by an arbitrary contract is not a trusted token alias.
         let token = TOKENS
@@ -273,30 +315,40 @@ impl Record {
             Query::Owner(id) | Query::TokenUri(id) | Query::Uri(id) => format!(" {id}"),
             _ => String::new(),
         };
-        let value = p.value(units.map_or_else(|| plain(raw), |v| plain(v).separate_with_commas()));
+        let value = p.value(plain(value));
         let mut t = table();
-        if units.is_some_and(|n| n != raw) {
-            t.add_row([p.key("raw"), plain(raw)]);
-        }
         self.context(&mut t, p);
         format!("{call}{args} = {value}\n{t}")
     }
 
-    pub fn render(&self, format: Format, color: ColorChoice) -> Result<String, &'static str> {
+    pub fn render(
+        &self,
+        format: Format,
+        color: ColorChoice,
+        unit: AmountFormat,
+    ) -> Result<String, &'static str> {
         let id = self.chain_id;
         let block = self.block;
         let address = self.address;
         let field = self.query.field();
         Ok(match (&self.answer, format) {
-            (Answer::Info(info), Format::Pretty) => info.pretty(self, Palette::new(color)),
+            (Answer::Info(info), Format::Pretty) => info.pretty(self, Palette::new(color), unit),
             (Answer::Info(info), _) => info.json(self),
             (Answer::Scalar { raw, .. }, Format::Raw) => plain(raw),
-            (Answer::Scalar { units, .. }, Format::Units) => units
-                .as_deref()
-                .map(plain)
-                .ok_or("decimals() is unavailable, use --raw for base units")?,
-            (Answer::Scalar { raw, units }, Format::Pretty) => {
-                self.scalar(Palette::new(color), raw, units.as_deref())
+            (Answer::Scalar { raw, decimals }, Format::Value | Format::Pretty) => {
+                let value = if self.query.is_quantity() {
+                    let amount = raw.parse::<U256>().map_err(|_| "invalid cached amount")?;
+                    unit.format(amount, *decimals).map_err(
+                        |_| "decimals() is unavailable; use --unit 'e*', --unit e18, or --unit raw",
+                    )?
+                } else {
+                    plain(raw)
+                };
+                if format == Format::Pretty {
+                    self.scalar(Palette::new(color), &value)
+                } else {
+                    value
+                }
             }
             (Answer::Scalar { raw, .. }, Format::Json) => {
                 let mut doc = json!({"chain_id":id, "block":block, "address":address.to_string(),
@@ -315,6 +367,7 @@ impl Record {
                     Query::Allowance(_, spender) => doc["spender"] = json!(spender.to_string()),
                     _ => {}
                 }
+                self.cache_json(&mut doc);
                 doc.to_string()
             }
         })
@@ -344,7 +397,10 @@ pub fn cache_info(info: &serde_json::Value, color: ColorChoice) -> String {
 }
 
 pub fn list(cli: &Cli, out: &mut impl Write) -> io::Result<()> {
-    let pretty = cli.pretty || !cli.json && !cli.raw && io::stdout().is_terminal();
+    let json = cli.json || cli.output == Some(Output::Json);
+    let pretty = cli.pretty
+        || cli.output == Some(Output::Table)
+        || !json && !cli.raw && cli.output != Some(Output::Value) && io::stdout().is_terminal();
     let p = Palette::new(cli.color);
     let mut t = table();
     if pretty {
@@ -355,7 +411,7 @@ pub fn list(cli: &Cli, out: &mut impl Write) -> io::Result<()> {
         .filter(|tkn| cli.chain.is_none_or(|id| id == tkn.chain_id))
     {
         let name = chain(tkn.chain_id).expect("built-in network").name;
-        if cli.json {
+        if json {
             writeln!(
                 out,
                 "{}",

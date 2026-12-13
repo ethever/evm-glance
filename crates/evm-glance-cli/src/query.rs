@@ -1,5 +1,5 @@
 //! Turn the short shell syntax into typed arguments before any RPC is sent.
-use evm_glance::{Address, Info, Overview, ReadError, Reader, U256, format_amount};
+use evm_glance::{Address, Info, Overview, ReadError, Reader, U256};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -21,7 +21,7 @@ pub enum Query {
 #[derive(Serialize, Deserialize)]
 pub enum Answer {
     Info(Box<Summary>),
-    Scalar { raw: String, units: Option<String> },
+    Scalar { raw: String, decimals: Option<u8> },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -204,6 +204,12 @@ impl Query {
         matches!(self, Self::Balance(_) | Self::Allowance(..) | Self::Supply)
     }
 
+    /// Quantities accept scientific or fixed-exponent display; token IDs,
+    /// decimals metadata, addresses and even numeric-looking names do not.
+    pub fn is_quantity(self) -> bool {
+        self.is_amount() || matches!(self, Self::MultiBalance(..))
+    }
+
     /// The whole read runs on a single node. Never pair a balance from one
     /// competitor with decimals from another. Raw reads skip metadata entirely.
     pub async fn read(
@@ -260,11 +266,16 @@ impl Query {
                 })?;
                 return Ok(Answer::Scalar {
                     raw: value.to_string(),
-                    units: decimals.map(|n| format_amount(value, n)),
+                    decimals,
                 });
             }
         };
-        Ok(Answer::Scalar { raw, units: None })
+        Ok(Answer::Scalar {
+            raw,
+            // ERC-1155 balances count indivisible items, so token mode uses no
+            // decimal scaling. Do not apply numeric formatting to IDs or names.
+            decimals: matches!(self, Self::MultiBalance(..)).then_some(0),
+        })
     }
 }
 

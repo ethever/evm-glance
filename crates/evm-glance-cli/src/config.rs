@@ -6,7 +6,7 @@ use std::{
 };
 
 use clap::ValueEnum;
-use evm_glance::{Strategy, chain, default_chain, parse_chain};
+use evm_glance::{AmountFormat, Strategy, chain, default_chain, parse_chain};
 use serde::Deserialize;
 
 #[derive(Clone, Copy, Deserialize, ValueEnum)]
@@ -42,10 +42,28 @@ enum DefaultChain {
 struct File {
     #[serde(default)]
     cache: crate::cache::Settings,
+    #[serde(default)]
+    display: Display,
     chain: Option<DefaultChain>,
     strategy: Option<Policy>,
     #[serde(default)]
     chains: HashMap<String, Network>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct Display {
+    #[serde(default, deserialize_with = "display_unit")]
+    unit: Option<AmountFormat>,
+}
+
+// Use the same grammar as --unit, including its exponent bounds. Leave an
+// omitted setting as None so automatic pipe output can keep raw integers.
+fn display_unit<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<AmountFormat>, D::Error> {
+    String::deserialize(de)?
+        .parse()
+        .map(Some)
+        .map_err(serde::de::Error::custom)
 }
 
 #[derive(Deserialize)]
@@ -72,6 +90,7 @@ fn one_or_many<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Vec<Str
 #[derive(Default)]
 pub struct Config {
     pub cache: crate::cache::Settings,
+    pub unit: Option<AmountFormat>,
     chain: Option<u64>,
     strategy: Option<Policy>,
     networks: HashMap<u64, Network>,
@@ -134,6 +153,7 @@ impl Config {
         }
         Ok(Self {
             cache: file.cache,
+            unit: file.display.unit,
             chain: match file.chain {
                 Some(DefaultChain::Name(name)) => Some(chain_id(&name)?),
                 Some(DefaultChain::Id(n)) => Some(n),
@@ -174,7 +194,7 @@ impl Config {
             None => vec![
                 expected
                     .and_then(chain)
-                    .ok_or("no built-in RPC for this chain, supply --rpc-url")?
+                    .ok_or("no built-in RPC for this chain, supply --rpc")?
                     .rpc_url,
             ],
         };
@@ -238,8 +258,29 @@ mod tests {
     }
 
     #[test]
+    fn display_unit_distinguishes_unset_from_explicit_scientific() {
+        assert_eq!(Config::default().unit, None);
+        assert_eq!(Config::parse("").unwrap().unit, None);
+        assert_eq!(Config::parse("[display]").unwrap().unit, None);
+        for (unit, expected) in [
+            ("e*", AmountFormat::Scientific),
+            ("default", AmountFormat::Scientific),
+            ("e18", AmountFormat::Exponent(18)),
+            ("token", AmountFormat::Token),
+            ("raw", AmountFormat::Raw),
+        ] {
+            let cfg = Config::parse(&format!("[display]\nunit = '{unit}'")).unwrap();
+            assert_eq!(cfg.unit, Some(expected));
+        }
+    }
+
+    #[test]
     fn rejects_mistakes_and_redacts_secrets() {
         for file in [
+            "[display]\nunit = 'e256'",
+            "[display]\nunit = 18",
+            "[display]\nunits = 'e18'",
+            "[display]\nunit = 'https://bad/private-key'",
             "rpc = ['https://bad/private-key']",
             "[chains.bsc]\nrpc = []",
             "[chains.bsc]\n[chains.56]",
