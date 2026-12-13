@@ -1,5 +1,5 @@
 //! Turn the short shell syntax into typed arguments before any RPC is sent.
-use evm_glance::{Address, Info, ReadError, Reader, U256, format_amount};
+use evm_glance::{Address, Info, Overview, ReadError, Reader, U256, format_amount};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Query {
@@ -18,13 +18,96 @@ pub enum Query {
 }
 
 pub enum Answer {
-    Info(Info),
+    Info(Box<Summary>),
     Scalar { raw: String, units: Option<String> },
 }
 
-fn address(s: &str) -> Result<Address, String> {
-    s.parse()
-        .map_err(|_| format!("expected a 20-byte address, got {s:?}"))
+pub enum Metadata {
+    Basic(Info),
+    Extended(Box<Overview>),
+}
+
+pub struct Account {
+    pub address: Address,
+    pub balance: U256,
+    pub approval: Option<(Address, U256)>,
+}
+
+pub struct Summary {
+    pub data: Metadata,
+    pub account: Option<Account>,
+}
+
+impl Summary {
+    /// The account, allowance and metadata share the same endpoint and block.
+    /// A requested balance or allowance must succeed, even if metadata is optional.
+    async fn read(
+        rpc: &Reader,
+        token: Address,
+        block: u64,
+        pretty: bool,
+        cli: &crate::Cli,
+    ) -> Result<Self, ReadError> {
+        let metadata = async {
+            if cli.extended || (pretty && !cli.basic) {
+                rpc.overview(token, block)
+                    .await
+                    .map(|v| Metadata::Extended(Box::new(v)))
+            } else {
+                rpc.info(token, block).await.map(Metadata::Basic)
+            }
+        };
+        let account = async {
+            let Some(address) = cli.account else {
+                return Ok(None);
+            };
+            let (balance, approval) =
+                tokio::try_join!(rpc.balance_of(token, address, block), async {
+                    if let Some(spender) = cli.spender {
+                        let value = rpc.allowance(token, address, spender, block).await?;
+                        Ok(Some((spender, value)))
+                    } else {
+                        Ok(None)
+                    }
+                })?;
+            Ok(Some(Account {
+                address,
+                balance,
+                approval,
+            }))
+        };
+        let (data, account) = tokio::try_join!(metadata, account)?;
+        Ok(Self { data, account })
+    }
+}
+
+/// Parse account arguments only. Contract identifiers still go through resolve().
+pub(crate) fn address(s: &str) -> Result<Address, String> {
+    if s.eq_ignore_ascii_case("zero") || s.eq_ignore_ascii_case("az") {
+        return Ok(Address::ZERO);
+    }
+    let (digits, radix) = match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        Some(hex)
+            if (1..=40).contains(&hex.len()) && hex.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            (hex, 16)
+        }
+        // Preserve unprefixed full addresses, including all-numeric ones.
+        None if s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()) => (s, 16),
+        None if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => (s, 10),
+        _ => {
+            return Err(format!(
+                "expected a full address, 0x-prefixed hex (1–40 digits) or a decimal integer, got {s:?}. Use 0 for the zero address"
+            ));
+        }
+    };
+    // from_word takes the low 20 bytes. Check the width before conversion so
+    // a value outside the address space can never wrap to a different account.
+    let value = U256::from_str_radix(digits, radix)
+        .ok()
+        .filter(|value| value.bit_len() <= 160)
+        .ok_or_else(|| "address exceeds 160 bits".to_owned())?;
+    Ok(Address::from_word(value.into()))
 }
 
 fn token_id(s: &str) -> Result<U256, String> {
@@ -45,20 +128,15 @@ impl Query {
         let Some((field, rest)) = args.split_first() else {
             return Ok(Self::Info);
         };
-        if rest.is_empty()
-            && let Ok(owner) = field.parse()
-        {
-            return Ok(Self::Balance(owner));
-        }
         match (field.to_ascii_lowercase().as_str(), rest) {
             ("info", []) => Ok(Self::Info),
             ("address" | "addr", []) => Ok(Self::Address),
             ("name", []) => Ok(Self::Name),
             ("symbol", []) => Ok(Self::Symbol),
             ("decimals", []) => Ok(Self::Decimals),
-            ("supply" | "totalsupply", []) => Ok(Self::Supply),
-            ("balance" | "balanceof" | "bal", [owner]) => Ok(Self::Balance(address(owner)?)),
-            ("balance" | "balanceof" | "bal", [owner, id]) => {
+            ("totalsupply" | "supply", []) => Ok(Self::Supply),
+            ("balanceof" | "balance" | "bal", [owner]) => Ok(Self::Balance(address(owner)?)),
+            ("balanceof" | "balance" | "bal", [owner, id]) => {
                 Ok(Self::MultiBalance(address(owner)?, token_id(id)?))
             }
             ("allowance", [owner, spender]) => {
@@ -67,9 +145,16 @@ impl Query {
             ("ownerof" | "owner", [id]) => Ok(Self::Owner(token_id(id)?)),
             ("tokenuri", [id]) => Ok(Self::TokenUri(token_id(id)?)),
             ("uri", [id]) => Ok(Self::Uri(token_id(id)?)),
-            ("balance" | "balanceof" | "bal", _) => Err("expected balance OWNER [ID]".into()),
-            ("allowance", _) => Err("expected allowance OWNER SPENDER".into()),
+            ("balanceof" | "balance" | "bal", _) => {
+                Err("expected balanceOf OWNER [ID]. Use 0 for the zero address".into())
+            }
+            ("allowance", _) => {
+                Err("expected allowance OWNER SPENDER. Use 0 for the zero address".into())
+            }
             ("ownerof" | "owner" | "tokenuri" | "uri", _) => Err(format!("expected {field} ID")),
+            (_, []) => address(field)
+                .map(Self::Balance)
+                .map_err(|e| format!("unknown field or invalid owner. {e}")),
             _ => Err(format!(
                 "unknown field or wrong arguments for {field:?}, see evg --help"
             )),
@@ -104,9 +189,14 @@ impl Query {
         token: Address,
         block: u64,
         scale: bool,
+        cli: &crate::Cli,
     ) -> Result<Answer, ReadError> {
         let raw = match self {
-            Self::Info => return rpc.info(token, block).await.map(Answer::Info),
+            Self::Info => {
+                return Ok(Answer::Info(Box::new(
+                    Summary::read(rpc, token, block, scale, cli).await?,
+                )));
+            }
             Self::Address => token.to_string(),
             Self::Name => rpc
                 .name(token, block)
@@ -159,6 +249,80 @@ impl Query {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn account_integers_are_left_padded_without_changing_full_addresses() {
+        for zero in ["0", "0x0", "zero", "az"] {
+            assert_eq!(address(zero).unwrap(), Address::ZERO);
+            assert_eq!(
+                Query::parse(&[zero.into()]).unwrap(),
+                Query::Balance(Address::ZERO)
+            );
+        }
+        for (input, value) in [("1", 1), ("0x1", 1), ("10", 10), ("0X10", 16)] {
+            assert_eq!(address(input).unwrap(), Address::with_last_byte(value));
+        }
+        let full = format!("{:040}", 10);
+        assert_eq!(address(&full).unwrap(), Address::with_last_byte(16));
+        assert_eq!(
+            address(&"aB".repeat(20)).unwrap(),
+            Address::repeat_byte(0xab)
+        );
+        let limit = U256::ONE << 160usize;
+        assert_eq!(
+            address(&(limit - U256::ONE).to_string()).unwrap(),
+            Address::repeat_byte(0xff)
+        );
+        assert!(address(&limit.to_string()).is_err());
+    }
+
+    #[test]
+    fn invalid_account_inputs_cannot_silently_become_zero() {
+        for bad in [
+            "", " ", "-1", "+1", "0x", "0X", "0xz", "dead", "1_0", "0.1", " 1", "1 ",
+        ] {
+            assert!(address(bad).is_err(), "{bad:?}");
+            assert!(Query::parse(&[bad.into()]).is_err(), "{bad:?}");
+        }
+        assert!(address(&format!("0x{}", "0".repeat(41))).is_err());
+        for args in [
+            vec!["balanceOf".into()],
+            vec!["balanceOf".into(), "".into()],
+        ] {
+            assert!(Query::parse(&args).unwrap_err().contains("Use 0"));
+        }
+    }
+
+    #[test]
+    fn query_aliases_and_overview_flags_share_account_syntax() {
+        use clap::Parser;
+
+        let one = Address::with_last_byte(1);
+        for field in ["balanceOf", "balance", "bal"] {
+            let query = Query::parse(&[field.into(), "0x1".into()]).unwrap();
+            assert_eq!(query, Query::Balance(one));
+            assert_eq!(query.field(), "balanceOf");
+        }
+        for field in ["totalSupply", "supply"] {
+            assert_eq!(
+                Query::parse(&[field.into()]).unwrap().field(),
+                "totalSupply"
+            );
+        }
+        assert_eq!(
+            Query::parse(&["balanceOf".into(), "az".into(), "0xff".into()]).unwrap(),
+            Query::MultiBalance(Address::ZERO, U256::from(255))
+        );
+        assert_eq!(
+            Query::parse(&["allowance".into(), "zero".into(), "1".into()]).unwrap(),
+            Query::Allowance(Address::ZERO, one)
+        );
+        let cli = crate::Cli::try_parse_from(["evg", "weth", "--account", "0", "--spender", "0X1"])
+            .unwrap();
+        assert_eq!(cli.account, Some(Address::ZERO));
+        assert_eq!(cli.spender, Some(one));
+        assert!(crate::Cli::try_parse_from(["evg", "weth", "--account", "dead"]).is_err());
+    }
 
     #[test]
     fn owner_shorthand_and_id_boundaries() {

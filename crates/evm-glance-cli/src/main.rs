@@ -11,7 +11,7 @@ use std::{
 };
 
 use clap::{ArgGroup, CommandFactory, Parser};
-use evm_glance::{Pool, PoolError, ResolveError, Snapshot, resolve};
+use evm_glance::{Address, Pool, PoolError, ResolveError, Snapshot, resolve};
 use thiserror::Error;
 
 use config::{Config, Policy};
@@ -19,20 +19,27 @@ use output::{Format, Record};
 use query::{Answer, Query};
 
 const EXAMPLES: &str = "Queries:
-  evg weth                      Overview of Ethereum WETH
-  evg wbnb                      Overview of BNB Smart Chain WBNB
-  evg TOKEN name|symbol|decimals|supply|address
-  evg TOKEN OWNER               Short for balanceOf OWNER
-  evg TOKEN balance OWNER [ID]  ERC-20, ERC-721 or ERC-1155 (with ID)
+  evg weth                        Overview of Ethereum WETH
+  evg wbnb                        Overview of BNB Smart Chain WBNB
+  evg TOKEN --account OWNER [--spender SPENDER]  Add balance and allowance
+  evg TOKEN name|symbol|decimals|totalSupply|address
+  evg TOKEN OWNER                 Short for balanceOf OWNER
+  evg TOKEN balanceOf OWNER [ID]  ERC-20, ERC-721 or ERC-1155 (with ID)
+  evg weth balanceOf 0            Zero address balance, same as evg weth 0
   evg TOKEN allowance OWNER SPENDER
-  evg TOKEN ownerOf ID          ERC-721 owner
-  evg TOKEN tokenURI ID         ERC-721 metadata URI
-  evg TOKEN uri ID              ERC-1155 metadata URI template
+  evg TOKEN ownerOf ID            ERC-721 owner
+  evg TOKEN tokenURI ID           ERC-721 metadata URI
+  evg TOKEN uri ID                ERC-1155 metadata URI template
+
+OWNER and SPENDER accept 40 hex digits, 0x-prefixed hex (1–40 digits), or an
+unsigned decimal integer up to 160 bits. Exactly 40 bare digits count as hex.
+Short values are padded on the left. Use 0, zero or az for the zero address.
+Aliases include balance and bal for balanceOf, and supply for totalSupply.
 
 Pipes:
   evg weth | jq -r .total_supply
   printf 'weth\\nwbnb\\n' | evg - symbol
-  evg usdc balance - --units < holders.txt
+  evg usdc balanceOf - --units < holders.txt
 
 A pipe gets one JSON object per overview or one plain value per field.
 Use - for one positional argument to read it line by line from stdin.
@@ -84,6 +91,26 @@ struct Cli {
     #[arg(short, long, conflicts_with_all=["token","units"])]
     list: bool,
 
+    /// Include this account's balance in the overview
+    #[arg(long, value_name = "OWNER", value_parser = query::address, conflicts_with = "list")]
+    account: Option<Address>,
+
+    /// Also include allowance(OWNER, SPENDER) in the overview
+    #[arg(long, value_parser = query::address, requires = "account")]
+    spender: Option<Address>,
+
+    /// Skip optional contract and proxy queries in the table
+    #[arg(long, conflicts_with_all = ["extended", "list"])]
+    basic: bool,
+
+    /// Add contract and proxy details to JSON (default for tables)
+    #[arg(long, conflicts_with = "list")]
+    extended: bool,
+
+    /// Color tables. Use --pretty --color always to force colors in a pipe
+    #[arg(long, value_enum, default_value_t, env = "EVG_COLOR")]
+    color: clap::ColorChoice,
+
     /// One compact JSON object per result
     #[arg(short, long)]
     json: bool,
@@ -133,6 +160,13 @@ struct Session<'a> {
 impl Session<'_> {
     async fn row(&mut self, token: &str, args: &[String]) -> Result<String, Error> {
         let query = Query::parse(args).map_err(Error::Usage)?;
+        if query != Query::Info
+            && (self.cli.account.is_some() || self.cli.basic || self.cli.extended)
+        {
+            return Err(Error::Usage(
+                "--basic, --extended and --account apply to token overviews only".into(),
+            ));
+        }
         let format = Format::choose(self.cli, query).map_err(|s| Error::Usage(s.into()))?;
         let expected = self.config.expected_chain(self.cli, token);
         // Resolve locally first where possible. A single custom node can instead
@@ -154,7 +188,7 @@ impl Session<'_> {
                     units: None,
                 },
             }
-            .render(format)
+            .render(format, self.cli.color)
             .map_err(Error::Unavailable);
         }
 
@@ -176,7 +210,7 @@ impl Session<'_> {
         };
         let scale = matches!(format, Format::Pretty | Format::Units);
         let answer = at
-            .run(async |rpc, height| query.read(rpc, address, height, scale).await)
+            .run(async |rpc, height| query.read(rpc, address, height, scale, self.cli).await)
             .await?;
         Record {
             chain_id: at.chain_id,
@@ -185,7 +219,7 @@ impl Session<'_> {
             query,
             answer,
         }
-        .render(format)
+        .render(format, self.cli.color)
         .map_err(Error::Unavailable)
     }
 }
