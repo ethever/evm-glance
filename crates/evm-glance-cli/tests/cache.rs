@@ -155,7 +155,7 @@ fn pinned_reads_can_bypass_a_cached_answer_without_replacing_it() {
     assert_eq!(info["entries"], 0);
     assert_eq!(info["max_entries"], 1024);
     assert_eq!(info["max_bytes"], 8_388_608);
-    assert_eq!(info["ttl_secs"], 60);
+    assert_eq!(info["ttl_secs"], 43_200);
     let args = ["-c", "1", "-b", "42", "weth", "1"];
     let fresh = &["eth_chainId", "eth_call"];
     assert_eq!(f.run(&args, "", fresh), "7\n");

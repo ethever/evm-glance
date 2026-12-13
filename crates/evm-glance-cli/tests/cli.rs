@@ -164,6 +164,16 @@ fn pretty_weth(query: &[&str], calls: Vec<Call>) -> String {
     stdout(evg(&args, "", HEAD, calls))
 }
 
+// Match both cells on the same row, independent of column padding.
+fn assert_row(table: &str, key: &str, value: &str) {
+    assert!(
+        table
+            .lines()
+            .any(|line| line.split('│').map(str::trim).eq(["", key, value, ""])),
+        "expected {key} = {value} in {table}"
+    );
+}
+
 fn json_line(out: Output, token: Address) -> Value {
     let text = stdout(out);
     assert!(!text.contains('\x1b'));
@@ -202,13 +212,13 @@ fn piped_info_is_one_json_record_at_a_single_block() {
     assert_eq!(json_line(forced, WETH), doc);
 }
 
-fn weth_extended() -> Vec<Call> {
+fn weth_extended(cap: U256) -> Vec<Call> {
     let mut calls = weth_metadata();
     calls.extend([
         call(WETH, balanceOfCall(WETH), U256::from(1_234_567)),
         call(WETH, ownerCall, OWNER),
         call(WETH, pausedCall, false),
-        call(WETH, capCall, U256::MAX),
+        call(WETH, capCall, cap),
         call(WETH, versionCall, "1.2".into()),
         // ERC-1967 implementation and admin slots.
         storage(
@@ -227,12 +237,19 @@ fn weth_extended() -> Vec<Call> {
 
 #[test]
 fn pretty_overview_includes_extra_reads_unless_basic_is_requested() {
-    let pretty = stdout(evg(&["weth", "--pretty"], "", HEAD, weth_extended()));
+    let pretty = pretty_weth(&[], weth_extended(U256::ZERO));
+    assert_row(&pretty, "name", "Wrapped Ether");
+    assert_row(&pretty, "symbol", "WETH");
+    assert_row(&pretty, "decimals", "18");
+    assert_row(&pretty, "balanceOf(self)", "0.000000000001234567");
+    assert_row(&pretty, "paused", "false");
+    assert_row(&pretty, "cap", "0");
     assert!(pretty.contains(&OWNER.to_string()), "{pretty}");
     assert!(pretty.contains(&SPENDER.to_string()), "{pretty}");
     let args = ["weth", "--pretty", "--basic"];
     let basic = stdout(evg(&args, "", HEAD, weth_metadata()));
-    assert!(basic.contains("Wrapped Ether"));
+    assert_row(&basic, "name", "Wrapped Ether");
+    assert!(!basic.contains("balanceOf(self)"));
     assert!(!basic.contains(&OWNER.to_string()));
 }
 
@@ -247,7 +264,7 @@ fn extended_json_includes_the_snapshot_fields_without_terminal_formatting() {
         "-b",
         "17",
     ];
-    let doc = json_line(evg(&args, "", "0x11", weth_extended()), WETH);
+    let doc = json_line(evg(&args, "", "0x11", weth_extended(U256::MAX)), WETH);
     assert_eq!(doc["block"], 17);
     assert_eq!(doc["protocol"], "erc20");
     assert_eq!(doc["code_size"], 2);
@@ -492,10 +509,13 @@ fn nft_metadata_uses_erc165_even_when_a_collection_reports_supply() {
         supports(hex!("d9b67a26"), false),
     ];
     let text = stdout(evg(&[&token.to_string(), "--pretty"], "", HEAD, calls));
-    for cell in ["Collection", "ART", "ERC-721", "200 (raw)"] {
-        assert!(text.contains(cell), "missing {cell} in {text}");
+    assert_row(&text, "protocol", "ERC-721");
+    assert_row(&text, "name", "Collection");
+    assert_row(&text, "symbol", "ART");
+    assert_row(&text, "totalSupply", "200 (raw)");
+    for key in ["decimals", "balanceOf(self)", "paused", "cap", "owner"] {
+        assert_row(&text, key, "—");
     }
-    assert!(text.contains('│'));
     // In addition to both outer borders the overview separates groups of fields.
     let rules = text
         .lines()
