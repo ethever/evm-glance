@@ -4,16 +4,16 @@
 
 用命令行工具（CLI）`evg` 或 Rust 库 `evm-glance` 只读查询以太坊虚拟机（EVM）兼容链上的代币。输入合约地址或内置简称可查看概览，追加账户地址可查余额。无需钱包、合约 ABI 文件或 API 密钥。
 
-![以太坊区块 26621010 的 USDC 概览，以及区块 26621031 上零地址的 WETH 余额](docs/terminal.png)
+![以太坊区块 26621583 的 WETH 概览](docs/terminal.png)
 
 ```sh
-cargo install --locked --git https://github.com/ethever/evm-glance --tag v0.1.1 evm-glance-cli
+cargo install --locked --git https://github.com/ethever/evm-glance --tag v0.1.2 evm-glance-cli
 
-evg usdc -b 26621010
+evg weth -b 26621583
 evg weth balanceOf 0 -b 26621031
 ```
 
-第二条查询会把 `0` 补全为零地址。终端输出的第一行显示精确余额。
+第一条查询逐行显示 `name`、`symbol`、`decimals`、`totalSupply` 和 `balanceOf(self)`。这里的 `self` 指 WETH 合约自身的地址。第二条查询把 `0` 补全为零地址，输出该地址的精确余额。
 
 ```text
 weth.balanceOf 0x0000000000000000000000000000000000000000 = 1,088.924170800877388827
@@ -55,13 +55,14 @@ evg usdc --account 0xdead --spender 1
 evg usdc --json --extended | jq '{code_size, self_balance, implementation, incomplete}'
 ```
 
-终端概览默认显示扩展信息。`--basic` 只查基础信息，`--extended` 可在 JSON 中加入扩展字段。`--account OWNER` 追加账户地址和余额，只有同时传入 `--spender SPENDER` 才会显示被授权地址和剩余额度。所有字段使用同一区块高度。
+终端概览的表头显示 `protocol`，下方分行列出 `chain`、`block` 和 `address`。所有字段使用同一区块高度。终端默认显示扩展字段，`--basic` 只查基础信息，`--extended` 可在 JSON 中加入扩展字段。
 
-- **标准字段**包括 [ERC-20](https://eips.ethereum.org/EIPS/eip-20) 的 `totalSupply`、`balanceOf` 和 `allowance`。`name`、`symbol`、`decimals` 是可选元数据。`self_balance` 表示代币合约地址自身持有的余额。
-- **扩展信息**包括运行时代码大小。对识别为 ERC-20 的合约，`evg` 还会查询 `owner()`、`paused()`、`cap()`、`version()`，并读取 ERC-1967 或 ZeppelinOS 代理合约的实现地址和管理员地址。
+- **标准字段**包括 [ERC-20](https://eips.ethereum.org/EIPS/eip-20) 的 `totalSupply`、`balanceOf` 和 `allowance`。`name`、`symbol`、`decimals` 是可选元数据。
+- **账户查询**使用 `--account OWNER` 追加 `account` 和 `balanceOf(account)`。再加 `--spender SPENDER` 可查看 `spender` 和 `allowance(account,spender)`。
+- **扩展字段**包括运行时代码的字节数（`codeSize`）。对识别为 ERC-20 的合约，`evg` 还会查询 `balanceOf(self)`（JSON 中为 `self_balance`）、`version`、`paused`（`true` 或 `false`）、`owner` 和 `cap`。ERC-1967 或 ZeppelinOS 代理信息显示为 `proxy.layout`、`proxy.implementation` 和 `proxy.admin`。
 - **协议识别**优先参考 ERC-165 对 ERC-721 和 ERC-1155 的声明，再根据读取结果推断 ERC-20，无法据此证明合约完全符合标准。区分同名代币时，请核对链 ID 和合约地址。
 
-JSON 中缺失的可选字段为 `null`。`incomplete: true` 表示部分扩展查询遇到节点错误。
+缺失值在终端保留原行并显示为 `—`，在 JSON 中为 `null`。真实的 `0`、`false` 和零地址照常显示。`incomplete: true` 表示部分扩展查询遇到节点错误。
 
 ## 金额与管道
 
@@ -105,7 +106,7 @@ strategy = "fallback"
 enabled = true
 max_entries = 1024
 max_bytes = 8388608
-ttl_secs = 60
+ttl_secs = 43200
 
 [chains.ethereum]
 rpc = ["http://127.0.0.1:8545", "http://127.0.0.1:8546"]
@@ -121,7 +122,9 @@ rpc = "http://127.0.0.1:9545"
 
 ## 本地结果缓存
 
-默认启用缓存（cache），只保存成功且完整的查询结果，有效期为 60 秒。缓存目录为 `$XDG_CACHE_HOME/evg/`，默认为 `~/.cache/evg/`。条目数或容量达到上限（1,024 条或 8 MiB）时，优先淘汰最久未使用的条目。`max_entries`、`ttl_secs` 必须为正整数，`max_bytes` 最小为 16,384 字节。结果可能包含账户地址，缓存不会明文保存 RPC 网址。
+默认启用缓存（cache），只保存成功且完整的查询结果。有效期（Time to Live，TTL）从写入起算，默认为 **12 小时**，命中缓存不会延长有效期。若配置文件的 `[cache]` 中已设置 `ttl_secs`，以配置值为准。
+
+缓存目录为 `$XDG_CACHE_HOME/evg/`，默认为 `~/.cache/evg/`。条目数或容量达到上限（1,024 条或 8 MiB）时，优先淘汰最久未使用的条目。`max_entries`、`ttl_secs` 必须为正整数，`max_bytes` 最小为 16,384 字节。结果可能包含账户地址，缓存不会明文保存 RPC 网址。
 
 ```sh
 evg -c 1 -b 26621031 weth balanceOf 0 --raw
@@ -131,14 +134,14 @@ evg --no-cache weth balanceOf 0
 evg cache clear                         # 清空本地查询缓存
 ```
 
-每次查询最新区块仍会访问节点，按链确认一次高度。已知链且用 `-b` 指定高度时，命中缓存即可离线返回。链、高度、节点列表及顺序、策略、合约、规范化后的查询和读取模式都相同，才能复用结果。上例中的 `0` 和 `zero` 指向同一个地址，`--raw` 和 `--json` 也都读取最小单位的余额。
+查询最新区块时，`evg` 先向节点确认当前高度，再查缓存，每次运行对每条链只确认一次。已知链且用 `-b` 指定高度时，命中缓存即可离线返回。CLI 版本、链、高度、节点列表及顺序、策略、合约、规范化后的查询和读取模式都相同，才能复用结果。上例中的 `0` 和 `zero` 指向同一个地址，`--raw` 和 `--json` 也都读取最小单位的余额。
 
 链重组可能改变同一高度的区块哈希（block hash），缓存无法检测这种变化。用 `--no-cache` 跳过本次缓存读写，或在 `[cache]` 下设置 `enabled = false` 关闭缓存。`evg cache info` 和 `evg cache clear` 均支持 `--json`，接入管道时默认输出 JSON。
 
 ## 在 Rust 中使用
 
 ```sh
-cargo add --git https://github.com/ethever/evm-glance --tag v0.1.1 evm-glance
+cargo add --git https://github.com/ethever/evm-glance --tag v0.1.2 evm-glance
 cargo add tokio --features macros,rt-multi-thread
 ```
 

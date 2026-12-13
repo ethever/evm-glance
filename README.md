@@ -4,16 +4,16 @@ English · [简体中文](README.zh-CN.md)
 
 `evg` reads EVM token contracts by address or symbol. Give it a token for an overview, add an account for its balance, or ask for a specific field. No wallet, ABI file or API key required.
 
-![USDC overview at Ethereum block 26621010 and the zero address's WETH balance at block 26621031](docs/terminal.png)
+![WETH overview at Ethereum block 26621583](docs/terminal.png)
 
 ```sh
-cargo install --locked --git https://github.com/ethever/evm-glance --tag v0.1.1 evm-glance-cli
+cargo install --locked --git https://github.com/ethever/evm-glance --tag v0.1.2 evm-glance-cli
 
-evg usdc -b 26621010
+evg weth -b 26621583
 evg weth balanceOf 0 -b 26621031
 ```
 
-The second query expands `0` to the zero address. The first line shows the expanded call and the exact amount.
+The first query shows `name`, `symbol`, `decimals`, `totalSupply` and `balanceOf(self)` on separate rows. Here `self` is the WETH contract address. The second query expands `0` to the zero address and prints its exact balance.
 
 ```text
 weth.balanceOf 0x0000000000000000000000000000000000000000 = 1,088.924170800877388827
@@ -55,13 +55,14 @@ evg usdc --account 0xdead --spender 1
 evg usdc --json --extended | jq '{code_size, self_balance, implementation, incomplete}'
 ```
 
-Terminal overviews include extra details by default. Use `--basic` to skip the extra calls, or `--extended` to include them in JSON. `--account OWNER` adds the account address and balance at the same height as the overview. The `spender` and `allowance` fields appear only when you also pass `--spender SPENDER`.
+The terminal shows `protocol` in the header, with separate rows for `chain`, `block` and `address`. All fields use the same block. The terminal includes extended fields by default. Use `--basic` to skip them or `--extended` to include them in JSON.
 
-- **[ERC-20](https://eips.ethereum.org/EIPS/eip-20)** defines `totalSupply`, `balanceOf` and `allowance`. Its metadata fields `name`, `symbol` and `decimals` are optional. `self_balance` is the token contract's own balance.
-- **Extended results** include runtime code size. For ERC-20 candidates, `evg` also reads `owner()`, `paused()`, `cap()` and `version()` where available and checks ERC-1967 and ZeppelinOS proxy slots for implementation and admin addresses.
+- **[ERC-20](https://eips.ethereum.org/EIPS/eip-20)** defines `totalSupply`, `balanceOf` and `allowance`. Its metadata fields `name`, `symbol` and `decimals` are optional.
+- **Account details** appear with `--account OWNER` as `account` and `balanceOf(account)`. Add `--spender SPENDER` for `spender` and `allowance(account,spender)`.
+- **Extended fields** include runtime code size (`codeSize`). For ERC-20 candidates, `evg` also reads `balanceOf(self)` (`self_balance` in JSON), `version`, `paused` (`true` or `false`), `owner` and `cap`. It checks ERC-1967 and ZeppelinOS proxy slots for `proxy.layout`, `proxy.implementation` and `proxy.admin`.
 - **Protocol detection** uses ERC-165 declarations for ERC-721 and ERC-1155 and infers ERC-20 from successful reads. This is a heuristic. Verify token identity by chain ID and contract address.
 
-Missing optional fields are `null` in JSON. `incomplete: true` flags an RPC failure during extra reads.
+The terminal keeps missing fields visible as `—`. JSON uses `null`. Actual values of `0`, `false` and the zero address remain visible. `incomplete: true` flags an RPC failure during extra reads.
 
 ## Use in a pipeline
 
@@ -113,7 +114,7 @@ strategy = "fallback"
 enabled = true
 max_entries = 1024
 max_bytes = 8388608
-ttl_secs = 60
+ttl_secs = 43200
 
 [chains.ethereum]
 rpc = ["http://127.0.0.1:8545", "http://127.0.0.1:8546"]
@@ -135,7 +136,9 @@ An explicit endpoint list replaces the default. Include a public endpoint yourse
 
 ### Local result cache
 
-By default, `evg` caches complete, successful reads for 60 seconds under `$XDG_CACHE_HOME/evg/` (normally `~/.cache/evg/`). It evicts the least recently used entries to stay within 1,024 entries and 8 MiB. Set `max_entries` and `ttl_secs` to positive integers and `max_bytes` to at least 16,384 bytes. Results can include account addresses. The cache never stores RPC URLs in plain text.
+By default, `evg` caches complete, successful reads for **12 hours** from insertion. A configured `ttl_secs` under `[cache]` overrides this default. Cache hits do not extend the lifetime.
+
+The cache lives under `$XDG_CACHE_HOME/evg/` (normally `~/.cache/evg/`). It evicts the least recently used entries to stay within 1,024 entries and 8 MiB. Set `max_entries` and `ttl_secs` to positive integers and `max_bytes` to at least 16,384 bytes. Results can include account addresses. The cache never stores RPC URLs in plain text.
 
 ```sh
 evg -c 1 -b 26621031 weth balanceOf 0 --raw
@@ -145,14 +148,14 @@ evg --no-cache weth balanceOf 0
 evg cache clear                         # Remove all cached results
 ```
 
-Each run that reads the latest block still contacts nodes to determine the height once per chain. With a known chain and explicit `-b`, a hit can be served offline. Reuse requires the same chain, height, ordered endpoints, strategy, contract, normalized query and read mode. The first two commands share a read because `0` and `zero` resolve to the same address and both output formats use base units.
+For latest-block reads, `evg` asks the nodes for the current height once per chain per run before checking the cache. With a known chain and explicit `-b`, a hit can be served offline. Reuse requires the same CLI version, chain, height, ordered endpoints, strategy, contract, normalized query and read mode. The first two commands share a read because `0` and `zero` resolve to the same address and both output formats use base units.
 
 The cache cannot detect a reorganization that changes the block hash at the same height. Use `--no-cache` to skip cache reads and writes, or set `enabled = false` under `[cache]` to disable caching. Both `evg cache info` and `evg cache clear` accept `--json` and default to JSON in pipes.
 
 ## Embed the Rust library
 
 ```sh
-cargo add --git https://github.com/ethever/evm-glance --tag v0.1.1 evm-glance
+cargo add --git https://github.com/ethever/evm-glance --tag v0.1.2 evm-glance
 cargo add tokio --features macros,rt-multi-thread
 ```
 
