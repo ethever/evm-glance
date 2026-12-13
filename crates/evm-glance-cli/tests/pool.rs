@@ -27,7 +27,7 @@ enum Node {
 fn symbols(strategy: Option<&str>, nodes: &[Node], tokens: &[&str]) -> (String, Vec<usize>) {
     let server = Server::new();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_evg"));
-    cmd.args(["--chain", "1", "--block", "42"]);
+    cmd.args(["--no-cache", "--chain", "1", "--block", "42"]);
     for i in 0..nodes.len() {
         cmd.arg("-r").arg(format!("http://{}/{i}", server.addr));
     }

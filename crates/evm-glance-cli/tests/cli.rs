@@ -79,6 +79,7 @@ fn storage(to: Address, slot: &str, address: Address) -> Call {
 fn evg(args: &[&str], stdin: &str, block: &str, mut calls: Vec<Call>) -> Output {
     let server = Server::new();
     let mut child = Command::new(env!("CARGO_BIN_EXE_evg"))
+        .arg("--no-cache")
         .args(args)
         .env("XDG_CONFIG_HOME", env!("CARGO_MANIFEST_DIR"))
         .env("ETH_RPC_URL", format!("http://{}", server.addr))
@@ -559,7 +560,7 @@ fn auto_color_respects_the_terminal_and_explicit_overrides() {
         let mut pty = Command::new("script");
         pty.args([
             "-qec",
-            r#"exec "$EVG" --no-config --chain 1 --color "$MODE" weth address"#,
+            r#"exec "$EVG" --no-config --no-cache --chain 1 --color "$MODE" weth address"#,
             "/dev/null",
         ])
         .env_clear()

@@ -13,7 +13,9 @@ use common::Server;
 
 fn evg(home: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_evg"));
-    cmd.env_clear().env("XDG_CONFIG_HOME", home);
+    cmd.env_clear()
+        .env("XDG_CONFIG_HOME", home)
+        .arg("--no-cache");
     cmd
 }
 
