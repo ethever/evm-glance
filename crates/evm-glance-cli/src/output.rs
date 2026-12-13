@@ -3,7 +3,7 @@ use clap::{ColorChoice, builder::styling::AnsiColor};
 use comfy_table::{
     ContentArrangement, ContentLineStyle, LineStyle, Table, presets::UTF8_FULL_CONDENSED,
 };
-use evm_glance::{Address, Info, Overview, TOKENS, chain, format_amount};
+use evm_glance::{Address, Info, Overview, ProxyStyle, TOKENS, chain, format_amount};
 use serde_json::json;
 use std::fmt::Display;
 use std::io::{self, IsTerminal, Write};
@@ -223,9 +223,8 @@ impl Summary {
             }
             if let Some(style) = o.proxy_style {
                 let layout = match style {
-                    "erc1967" => "ERC-1967",
-                    "zeppelinos" => "ZeppelinOS",
-                    other => other,
+                    ProxyStyle::Erc1967 => "ERC-1967",
+                    ProxyStyle::ZeppelinOs => "ZeppelinOS",
                 };
                 t.add_row([ext("Proxy layout"), layout.to_owned()]);
             }
@@ -283,10 +282,10 @@ impl Record {
             Query::Owner(id) | Query::TokenUri(id) | Query::Uri(id) => format!(" {id}"),
             _ => String::new(),
         };
-        let value = p.value(units.map_or_else(|| plain(raw), |v| v.separate_with_commas()));
+        let value = p.value(units.map_or_else(|| plain(raw), |v| plain(v).separate_with_commas()));
         let mut t = table();
         if units.is_some_and(|n| n != raw) {
-            t.add_row([p.key("Raw"), raw.to_owned()]);
+            t.add_row([p.key("Raw"), plain(raw)]);
         }
         self.context(&mut t, p);
         format!("{call}{args} = {value}\n{t}")
@@ -302,7 +301,8 @@ impl Record {
             (Answer::Info(info), _) => info.json(self),
             (Answer::Scalar { raw, .. }, Format::Raw) => plain(raw),
             (Answer::Scalar { units, .. }, Format::Units) => units
-                .clone()
+                .as_deref()
+                .map(plain)
                 .ok_or("decimals() is unavailable, use --raw for base units")?,
             (Answer::Scalar { raw, units }, Format::Pretty) => {
                 self.scalar(Palette::new(color), raw, units.as_deref())
@@ -328,6 +328,28 @@ impl Record {
             }
         })
     }
+}
+
+pub fn cache_info(info: &serde_json::Value, color: ColorChoice) -> String {
+    let p = Palette::new(color);
+    let mut t = table();
+    let status = if info["enabled"] == true {
+        "Enabled"
+    } else {
+        "Disabled"
+    };
+    t.set_header([p.key("Cache"), p.value(status)]);
+    t.add_row([
+        p.key("Entries"),
+        format!("{} / {}", info["entries"], info["max_entries"]),
+    ]);
+    t.add_row([
+        p.key("Storage"),
+        format!("{} / {} bytes", info["size_bytes"], info["max_bytes"]),
+    ]);
+    t.add_row([p.key("Lifetime"), format!("{} s", info["ttl_secs"])]);
+    t.add_row([p.key("File"), plain(info["path"].as_str().unwrap_or("—"))]);
+    t.to_string()
 }
 
 pub fn list(cli: &Cli, out: &mut impl Write) -> io::Result<()> {

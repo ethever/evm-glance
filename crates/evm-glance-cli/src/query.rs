@@ -1,7 +1,8 @@
 //! Turn the short shell syntax into typed arguments before any RPC is sent.
 use evm_glance::{Address, Info, Overview, ReadError, Reader, U256, format_amount};
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum Query {
     Info,
     Address,
@@ -17,25 +18,48 @@ pub enum Query {
     Uri(U256),
 }
 
+#[derive(Serialize, Deserialize)]
 pub enum Answer {
     Info(Box<Summary>),
     Scalar { raw: String, units: Option<String> },
 }
 
+#[derive(Serialize, Deserialize)]
 pub enum Metadata {
     Basic(Info),
     Extended(Box<Overview>),
 }
 
+#[derive(Serialize, Deserialize)]
 pub struct Account {
     pub address: Address,
     pub balance: U256,
     pub approval: Option<(Address, U256)>,
 }
 
+#[derive(Serialize, Deserialize)]
 pub struct Summary {
     pub data: Metadata,
     pub account: Option<Account>,
+}
+
+/// Reading extra metadata or decimals changes the RPCs needed for the same
+/// field. Presentation details such as colors do not belong in the cache key.
+#[derive(Clone, Copy, Serialize)]
+pub struct ReadOptions {
+    pub extended: bool,
+    pub scale: bool,
+    pub account: Option<Address>,
+    pub spender: Option<Address>,
+}
+
+impl Answer {
+    pub fn complete(&self) -> bool {
+        match self {
+            Self::Info(summary) => !matches!(&summary.data, Metadata::Extended(o) if o.incomplete),
+            Self::Scalar { .. } => true,
+        }
+    }
 }
 
 impl Summary {
@@ -45,11 +69,10 @@ impl Summary {
         rpc: &Reader,
         token: Address,
         block: u64,
-        pretty: bool,
-        cli: &crate::Cli,
+        options: ReadOptions,
     ) -> Result<Self, ReadError> {
         let metadata = async {
-            if cli.extended || (pretty && !cli.basic) {
+            if options.extended {
                 rpc.overview(token, block)
                     .await
                     .map(|v| Metadata::Extended(Box::new(v)))
@@ -58,12 +81,12 @@ impl Summary {
             }
         };
         let account = async {
-            let Some(address) = cli.account else {
+            let Some(address) = options.account else {
                 return Ok(None);
             };
             let (balance, approval) =
                 tokio::try_join!(rpc.balance_of(token, address, block), async {
-                    if let Some(spender) = cli.spender {
+                    if let Some(spender) = options.spender {
                         let value = rpc.allowance(token, address, spender, block).await?;
                         Ok(Some((spender, value)))
                     } else {
@@ -188,13 +211,12 @@ impl Query {
         rpc: &Reader,
         token: Address,
         block: u64,
-        scale: bool,
-        cli: &crate::Cli,
+        options: ReadOptions,
     ) -> Result<Answer, ReadError> {
         let raw = match self {
             Self::Info => {
                 return Ok(Answer::Info(Box::new(
-                    Summary::read(rpc, token, block, scale, cli).await?,
+                    Summary::read(rpc, token, block, options).await?,
                 )));
             }
             Self::Address => token.to_string(),
@@ -230,7 +252,7 @@ impl Query {
                     }
                 };
                 let (value, decimals) = tokio::try_join!(amount, async {
-                    if scale {
+                    if options.scale {
                         rpc.decimals(token, block).await
                     } else {
                         Ok(None)

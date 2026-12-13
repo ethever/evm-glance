@@ -40,6 +40,8 @@ enum DefaultChain {
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct File {
+    #[serde(default)]
+    cache: crate::cache::Settings,
     chain: Option<DefaultChain>,
     strategy: Option<Policy>,
     #[serde(default)]
@@ -69,6 +71,7 @@ fn one_or_many<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Vec<Str
 
 #[derive(Default)]
 pub struct Config {
+    pub cache: crate::cache::Settings,
     chain: Option<u64>,
     strategy: Option<Policy>,
     networks: HashMap<u64, Network>,
@@ -112,6 +115,7 @@ impl Config {
                 + 1;
             format!("invalid configuration near line {line} (see config.example.toml)")
         })?;
+        file.cache.validate()?;
         let mut networks = HashMap::new();
         for (key, network) in file.chains {
             let id = chain_id(&key)?;
@@ -129,6 +133,7 @@ impl Config {
             }
         }
         Ok(Self {
+            cache: file.cache,
             chain: match file.chain {
                 Some(DefaultChain::Name(name)) => Some(chain_id(&name)?),
                 Some(DefaultChain::Id(n)) => Some(n),

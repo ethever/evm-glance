@@ -1,3 +1,4 @@
+mod cache;
 mod config;
 mod output;
 mod query;
@@ -14,9 +15,11 @@ use clap::{ArgGroup, CommandFactory, Parser};
 use evm_glance::{Address, Pool, PoolError, ResolveError, Snapshot, resolve};
 use thiserror::Error;
 
+use cache::Cache;
 use config::{Config, Policy};
 use output::{Format, Record};
-use query::{Answer, Query};
+use query::{Answer, Query, ReadOptions};
+use sha2::{Digest, Sha256};
 
 const EXAMPLES: &str = "Queries:
   evg weth                        Overview of Ethereum WETH
@@ -35,6 +38,11 @@ OWNER and SPENDER accept 40 hex digits, 0x-prefixed hex (1–40 digits), or an
 unsigned decimal integer up to 160 bits. Exactly 40 bare digits count as hex.
 Short values are padded on the left. Use 0, zero or az for the zero address.
 Aliases include balance and bal for balanceOf, and supply for totalSupply.
+
+Cache:
+  evg cache info [--json]        Inspect cache size, expiry and limits
+  evg cache clear [--json]       Remove local results
+  evg --no-cache usdc            Bypass the cache for this run
 
 Pipes:
   evg weth | jq -r .total_supply
@@ -86,6 +94,10 @@ struct Cli {
     /// Skip the local configuration file
     #[arg(long)]
     no_config: bool,
+
+    /// Skip both cache lookups and writes
+    #[arg(long)]
+    no_cache: bool,
 
     /// Show built-in shortcuts offline, optionally filtered with --chain
     #[arg(short, long, conflicts_with_all=["token","units"])]
@@ -153,6 +165,7 @@ fn input_error(token: &str, err: ResolveError) -> Error {
 struct Session<'a> {
     cli: &'a Cli,
     config: Config,
+    cache: Option<Cache>,
     // Keep one block and one rotation cursor per network for the entire stream.
     snapshots: HashMap<Option<u64>, Snapshot>,
 }
@@ -192,7 +205,88 @@ impl Session<'_> {
             .map_err(Error::Unavailable);
         }
 
-        let at = match self.snapshots.entry(expected) {
+        let options = ReadOptions {
+            extended: query == Query::Info
+                && (self.cli.extended || (format == Format::Pretty && !self.cli.basic)),
+            scale: query.is_amount() && matches!(format, Format::Pretty | Format::Units),
+            account: self.cli.account,
+            spender: self.cli.spender,
+        };
+        // A pinned height and an independently known chain are sufficient
+        // for a cache hit. Never use a cached "latest" height or infer the
+        // chain of an unpinned custom RPC from a previous invocation.
+        let (chain_id, block) = match expected.zip(self.cli.block) {
+            Some(pair) => pair,
+            None => {
+                let at = self.snapshot(expected).await?;
+                (at.chain_id, at.block)
+            }
+        };
+        let address = match resolved {
+            Some(a) => a,
+            None => resolve(chain_id, token).map_err(|e| input_error(token, e))?,
+        };
+
+        let key = if self.cache.is_some() && query != Query::Address {
+            let (urls, strategy) = self
+                .config
+                .endpoints(self.cli, expected)
+                .map_err(Error::Usage)?;
+            // A structured JSON tuple avoids concatenation collisions. Only the
+            // digest is persisted. No provider URL is stored in the database.
+            let identity = (
+                env!("CARGO_PKG_VERSION"),
+                urls,
+                format!("{strategy:?}"),
+                chain_id,
+                block,
+                address,
+                query,
+                options,
+            );
+            serde_json::to_vec(&identity).ok().map(Sha256::digest)
+        } else {
+            None
+        };
+        let hit = key
+            .as_ref()
+            .and_then(|k| self.cache.as_mut()?.get(k))
+            .and_then(|bytes| serde_json::from_slice::<Answer>(&bytes).ok())
+            .filter(Answer::complete);
+        let cached = hit.is_some();
+        let answer = match hit {
+            Some(answer) => answer,
+            None => {
+                self.snapshot(expected)
+                    .await?
+                    .run(|rpc, height| query.read(rpc, address, height, options))
+                    .await?
+            }
+        };
+        let record = Record {
+            chain_id,
+            block: Some(block),
+            address,
+            query,
+            answer,
+        };
+        let text = record
+            .render(format, self.cli.color)
+            .map_err(Error::Unavailable)?;
+        // Only store typed answers after a successful read and render. A
+        // different terminal width or color setting then needs no extra RPC.
+        if !cached
+            && record.answer.complete()
+            && let (Some(cache), Some(key)) = (&mut self.cache, key)
+            && let Ok(bytes) = serde_json::to_vec(&record.answer)
+        {
+            cache.put(&key, &bytes);
+        }
+        Ok(text)
+    }
+
+    async fn snapshot(&mut self, expected: Option<u64>) -> Result<&Snapshot, Error> {
+        Ok(match self.snapshots.entry(expected) {
             Entry::Occupied(e) => e.into_mut(),
             Entry::Vacant(e) => {
                 let (urls, strategy) = self
@@ -203,25 +297,39 @@ impl Session<'_> {
                     .map_err(|e| Error::Usage(e.to_string()))?;
                 e.insert(pool.snapshot(self.cli.block).await?)
             }
-        };
-        let address = match resolved {
-            Some(a) => a,
-            None => resolve(at.chain_id, token).map_err(|e| input_error(token, e))?,
-        };
-        let scale = matches!(format, Format::Pretty | Format::Units);
-        let answer = at
-            .run(async |rpc, height| query.read(rpc, address, height, scale, self.cli).await)
-            .await?;
-        Record {
-            chain_id: at.chain_id,
-            block: Some(at.block),
-            address,
-            query,
-            answer,
-        }
-        .render(format, self.cli.color)
-        .map_err(Error::Unavailable)
+        })
     }
+}
+
+fn manage_cache(cli: &Cli, settings: cache::Settings) -> Result<u8, Error> {
+    let usage = || Error::Usage("expected evg cache info|clear [--json]".into());
+    if cli.no_cache || cli.units || cli.raw || cli.account.is_some() || cli.extended || cli.basic {
+        return Err(usage());
+    }
+    let action = match cli.query.as_slice() {
+        [] => "info",
+        [action] if matches!(action.as_str(), "info" | "clear") => action,
+        _ => return Err(usage()),
+    };
+    let mut cache = Cache::open(settings)?;
+    let mut stdout = io::stdout().lock();
+    let json = cli.json || (!cli.pretty && !stdout.is_terminal());
+    if action == "clear" {
+        let count = cache.clear()?;
+        if json {
+            writeln!(stdout, "{}", serde_json::json!({"cleared":count}))?;
+        } else {
+            writeln!(stdout, "Cleared {count} cached results")?;
+        }
+    } else {
+        let info = cache.info()?;
+        if json {
+            writeln!(stdout, "{info}")?;
+        } else {
+            writeln!(stdout, "{}", output::cache_info(&info, cli.color))?;
+        }
+    }
+    Ok(0)
 }
 
 async fn run(mut cli: Cli) -> Result<u8, Error> {
@@ -243,11 +351,21 @@ async fn run(mut cli: Cli) -> Result<u8, Error> {
     } else {
         Config::load(cli.config.as_deref()).map_err(Error::Usage)?
     };
+    if cli.token.as_deref() == Some("cache") {
+        return manage_cache(&cli, config.cache);
+    }
+    // Local cache failures must never turn a healthy chain read into a CLI error.
+    let cache = if !cli.no_cache && config.cache.enabled {
+        Cache::open(config.cache).ok()
+    } else {
+        None
+    };
     let mut fields = vec![cli.token.take().unwrap_or_else(|| "-".into())];
     fields.append(&mut cli.query);
     let mut session = Session {
         cli: &cli,
         config,
+        cache,
         snapshots: HashMap::new(),
     };
     let mut stdout = io::stdout().lock();
