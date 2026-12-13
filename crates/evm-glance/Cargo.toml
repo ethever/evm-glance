@@ -1,0 +1,13 @@
+[package]
+name = "evm-glance"
+description = "Block-pinned, read-only EVM token queries with Alloy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+alloy.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+futures-util = "0.3"
