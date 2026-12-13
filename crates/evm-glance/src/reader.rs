@@ -4,10 +4,10 @@ use std::{fmt, future::IntoFuture, time::Duration};
 
 use abi::{MultiToken, Token};
 use alloy::{
-    primitives::{Address, Bytes, U256},
+    primitives::{Address, Bytes, U64, U256, keccak256},
     providers::{Provider, RootProvider},
     rpc::types::TransactionRequest,
-    sol_types::SolCall,
+    sol_types::{SolCall, SolValue},
     transports::{TransportError, http::reqwest::Url},
 };
 use thiserror::Error;
@@ -26,6 +26,12 @@ mod abi {
             function supportsInterface(bytes4 interfaceId) external view returns (bool);
             function ownerOf(uint256 id) external view returns (address);
             function tokenURI(uint256 id) external view returns (string);
+
+            // Common extensions, outside the ERC-20 interface.
+            function owner() external view returns (address);
+            function paused() external view returns (bool);
+            function cap() external view returns (uint256);
+            function version() external view returns (string);
         }
 
         interface MultiToken {
@@ -65,6 +71,41 @@ pub struct Info {
     pub decimals: Option<u8>,
     /// Raw units as returned by totalSupply(), including a legitimate zero.
     pub total_supply: Option<U256>,
+}
+
+/// A block-pinned [Info] with runtime code size and optional ERC-20 details.
+/// Values reflect contract responses and storage, without certifying behavior.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Overview {
+    pub info: Info,
+    /// Runtime bytecode length in bytes at the queried address.
+    pub code_size: usize,
+    /// Raw token units held by the token contract itself, via balanceOf(token).
+    pub self_balance: Option<U256>,
+    /// Literal owner() response, including an explicitly returned zero address.
+    pub owner: Option<Address>,
+    pub paused: Option<bool>,
+    /// Raw token units returned by cap().
+    pub cap: Option<U256>,
+    pub version: Option<String>,
+    /// Nonzero address in a recognized direct implementation slot.
+    pub implementation: Option<Address>,
+    /// Nonzero address in the matching layout's admin slot, if populated.
+    pub admin: Option<Address>,
+    /// Observed storage layout (`erc1967` or `zeppelinos`).
+    pub proxy_style: Option<&'static str>,
+    /// An RPC failure prevented one or more extra reads. Unsupported getters
+    /// (revert or invalid ABI response) simply leave the relevant field absent.
+    pub incomplete: bool,
+}
+
+impl Overview {
+    fn field<T>(&mut self, result: Result<Option<T>, ReadError>) -> Option<T> {
+        result.unwrap_or_else(|_| {
+            self.incomplete = true;
+            None
+        })
+    }
 }
 
 /// Errors omit the endpoint URL and raw server messages, which can contain credentials.
@@ -159,7 +200,13 @@ impl Reader {
     /// ERC-165 declarations take precedence over ERC-20 heuristics. Contracts can
     /// return arbitrary data, so a classification cannot certify compliance.
     pub async fn info(&self, token: Address, block: u64) -> Result<Info, ReadError> {
-        if self.code_at(token, block).await?.is_empty() {
+        Ok(self.base(token, block).await?.info)
+    }
+
+    // Retain the code length and any balance already read for classification.
+    async fn base(&self, token: Address, block: u64) -> Result<Overview, ReadError> {
+        let code_size = self.code_at(token, block).await?.len();
+        if code_size == 0 {
             return Err(ReadError::NoCode { token, block });
         }
 
@@ -173,6 +220,7 @@ impl Reader {
 
         // ERC-20 makes decimals optional. For older implementations, probe two
         // required getters using the contract's address without assuming a holder.
+        let mut self_balance = None;
         let protocol = match declared {
             Some(protocol) => protocol,
             None if total_supply.is_none() => Protocol::Unknown,
@@ -183,19 +231,114 @@ impl Reader {
                     optional(self.allowance(token, token, token, block)),
                 )?;
                 if balance.is_some() && allowance.is_some() {
+                    self_balance = balance;
                     Protocol::Erc20
                 } else {
                     Protocol::Unknown
                 }
             }
         };
-        Ok(Info {
-            protocol,
-            name,
-            symbol,
-            decimals,
-            total_supply,
+        Ok(Overview {
+            info: Info {
+                protocol,
+                name,
+                symbol,
+                decimals,
+                total_supply,
+            },
+            code_size,
+            self_balance,
+            owner: None,
+            paused: None,
+            cap: None,
+            version: None,
+            implementation: None,
+            admin: None,
+            proxy_style: None,
+            incomplete: false,
         })
+    }
+
+    /// Fetch [Self::info] and runtime code size. Only ERC-20 candidates get
+    /// extra reads. Base metadata errors propagate as in [Self::info], while
+    /// RPC failures on the extra reads set [Overview::incomplete].
+    pub async fn overview(&self, token: Address, block: u64) -> Result<Overview, ReadError> {
+        let mut result = self.base(token, block).await?;
+        if result.info.protocol != Protocol::Erc20 {
+            return Ok(result);
+        }
+
+        let cached = result.self_balance;
+        let (balance, owner, paused, cap, version, ()) = tokio::join!(
+            async {
+                match cached {
+                    Some(_) => Ok(cached),
+                    None => optional(self.balance_of(token, token, block)).await,
+                }
+            },
+            optional(self.call(token, Token::ownerCall {}, block)),
+            optional(self.call(token, Token::pausedCall {}, block)),
+            optional(self.call(token, Token::capCall {}, block)),
+            optional(self.raw(token, Token::versionCall {}, block)),
+            self.read_proxy(token, block, &mut result),
+        );
+        result.self_balance = result.field(balance);
+        result.owner = result.field(owner);
+        result.paused = result.field(paused);
+        result.cap = result.field(cap);
+        result.version = result
+            .field(version)
+            .and_then(|data| metadata::<Token::versionCall>(&data));
+        Ok(result)
+    }
+
+    async fn read_proxy(&self, token: Address, block: u64, result: &mut Overview) {
+        // ERC-1967 uses keccak256(label) - 1. The older layout uses the hash directly.
+        // https://eips.ethereum.org/EIPS/eip-1967
+        // https://github.com/OpenZeppelin/openzeppelin-upgrades/blob/master/packages/core/src/eip-1967.ts
+        for (style, implementation, admin, offset) in [
+            (
+                "erc1967",
+                "eip1967.proxy.implementation",
+                "eip1967.proxy.admin",
+                1,
+            ),
+            (
+                "zeppelinos",
+                "org.zeppelinos.proxy.implementation",
+                "org.zeppelinos.proxy.admin",
+                0,
+            ),
+        ] {
+            let slot = |label: &str| U256::from_be_bytes(keccak256(label).0) - U256::from(offset);
+            let address = self.slot_address(token, slot(implementation), block).await;
+            if let Some(address) = result.field(address) {
+                result.implementation = Some(address);
+                result.proxy_style = Some(style);
+                // Avoid reading unrelated admin slots or mixing the two layouts.
+                result.admin = result.field(self.slot_address(token, slot(admin), block).await);
+                break;
+            }
+        }
+    }
+
+    async fn slot_address(
+        &self,
+        token: Address,
+        slot: U256,
+        block: u64,
+    ) -> Result<Option<Address>, ReadError> {
+        // Preserve the wire length. A numeric storage value would silently
+        // left-pad a truncated response into a plausible address.
+        let method = "eth_getStorageAt";
+        let params = (token, slot, U64::from(block));
+        let word: Bytes = request(method, self.provider.raw_request(method.into(), params)).await?;
+        if word.len() != 32 {
+            return Ok(None);
+        }
+        Ok(Address::abi_decode_validate(&word)
+            .ok()
+            .filter(|a| !a.is_zero()))
     }
 
     async fn declared_protocol(
@@ -388,6 +531,96 @@ impl Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn push_base(rpc: &alloy::transports::mock::Asserter, decimals: Option<u8>) {
+        for bytes in [
+            vec![0x60, 0x00],
+            "Token".abi_encode(),
+            "TKN".abi_encode(),
+            decimals
+                .as_ref()
+                .map(Token::decimalsCall::abi_encode_returns)
+                .unwrap_or_default(),
+            U256::from(100).abi_encode(),
+            false.abi_encode(), // No ERC-165 declaration.
+        ] {
+            rpc.push_success(&Bytes::from(bytes));
+        }
+    }
+
+    #[tokio::test]
+    async fn overview_reuses_classification_balance_and_reads_legacy_layout() {
+        let (reader, rpc) = Reader::mocked();
+        push_base(&rpc, None);
+        let implementation = Address::repeat_byte(1);
+        let admin = Address::repeat_byte(2);
+        let mut version = [0; 32];
+        version[..2].copy_from_slice(b"v1");
+        for bytes in [
+            U256::from(7).abi_encode(), // balance and allowance for classification
+            U256::ZERO.abi_encode(),
+            Address::ZERO.abi_encode(),
+            false.abi_encode(),
+            vec![], // unsupported cap()
+            version.to_vec(),
+            Address::ZERO.abi_encode(), // empty ERC-1967 slot
+            implementation.abi_encode(),
+            admin.abi_encode(),
+        ] {
+            rpc.push_success(&Bytes::from(bytes));
+        }
+        let result = reader.overview(Address::repeat_byte(3), 10).await.unwrap();
+        assert_eq!(result.info.protocol, Protocol::Erc20);
+        assert_eq!(result.code_size, 2);
+        assert_eq!(result.self_balance, Some(U256::from(7)));
+        assert_eq!(result.owner, Some(Address::ZERO));
+        assert_eq!(result.paused, Some(false));
+        assert_eq!(result.cap, None);
+        assert_eq!(result.version.as_deref(), Some("v1"));
+        assert_eq!(result.proxy_style, Some("zeppelinos"));
+        assert_eq!(result.implementation, Some(implementation));
+        assert_eq!(result.admin, Some(admin));
+        assert!(!result.incomplete);
+        assert!(rpc.read_q().is_empty());
+    }
+
+    #[tokio::test]
+    async fn overview_keeps_other_fields_after_rpc_failure() {
+        let (reader, rpc) = Reader::mocked();
+        push_base(&rpc, Some(6));
+        rpc.push_success(&Bytes::from(U256::ZERO.abi_encode()));
+        rpc.push_failure_msg("rate limit exceeded");
+        rpc.push_success(&Bytes::from(U256::from(2).abi_encode())); // invalid boolean
+        rpc.push_failure_msg("execution reverted");
+        rpc.push_success(&Bytes::from("2".abi_encode()));
+        let implementation = Address::repeat_byte(4);
+        rpc.push_success(&implementation.into_word());
+        rpc.push_success(&Address::ZERO.into_word());
+
+        let result = reader.overview(Address::ZERO, 10).await.unwrap();
+        assert!(result.incomplete);
+        assert_eq!(result.info.symbol.as_deref(), Some("TKN"));
+        assert_eq!(result.self_balance, Some(U256::ZERO));
+        assert_eq!(result.owner, None);
+        assert_eq!(result.paused, None);
+        assert_eq!(result.cap, None);
+        assert_eq!(result.version.as_deref(), Some("2"));
+        assert_eq!(result.proxy_style, Some("erc1967"));
+        assert_eq!(result.implementation, Some(implementation));
+        assert_eq!(result.admin, None);
+    }
+
+    #[tokio::test]
+    async fn storage_addresses_require_one_clean_nonzero_word() {
+        let (reader, rpc) = Reader::mocked();
+        for word in [vec![0; 32], vec![1; 20], vec![1; 32], vec![1; 64]] {
+            rpc.push_success(&Bytes::from(word));
+            assert_eq!(
+                reader.slot_address(Address::ZERO, U256::ZERO, 10).await,
+                Ok(None)
+            );
+        }
+    }
 
     #[test]
     fn name_accepts_dynamic_strings_and_right_padded_legacy_words() {

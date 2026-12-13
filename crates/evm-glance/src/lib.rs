@@ -1,6 +1,10 @@
 //! Typed EVM token reads. Use [Reader] for one node, or [Pool] to handle
 //! failover and race multiple endpoints at a common block height.
 //!
+//! [Reader::info] fetches basic metadata. [Reader::overview] also reports
+//! runtime code size and probes common ERC-20 extensions. Check
+//! [Overview::incomplete] for RPC failures during those extra reads.
+//!
 //! ```no_run
 //! use evm_glance::{Pool, Strategy, chain, resolve};
 //!
